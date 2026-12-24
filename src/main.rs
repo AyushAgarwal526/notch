@@ -8,6 +8,7 @@ mod glass;
 #[cfg(test)]
 mod icon;
 mod media;
+mod panel;
 mod render;
 mod settings;
 
@@ -35,6 +36,7 @@ use windows_core::{HSTRING, PCSTR, PCWSTR, Result, w};
 use audio::{Audio, BARS, Devices, Output, Volume};
 use glass::Glass;
 use media::{Cmd, MEDIA, Media};
+use panel::{Kind, Panel, Place, Row};
 use render::{Hit, Part, Renderer, View, mix};
 use settings::Settings;
 
@@ -190,7 +192,15 @@ struct App {
     /// Whether we want the volume keys, and whether Windows gave them to us.
     want_keys: bool,
     keys: bool,
+    /// The menu is open, as our own panel or, for screen readers, as Windows' own.
     menu_open: bool,
+    panel: Option<Panel>,
+    page: Page,
+    /// The sound outputs that the menu lists.
+    outputs: Vec<Output>,
+    /// The window that had the keyboard before the menu, and when the menu closed.
+    before: HWND,
+    closed: Instant,
     /// Sent by Windows when the taskbar restarts and has forgotten us.
     taskbar_created: u32,
     display_on: bool,
@@ -237,7 +247,6 @@ fn main() -> Result<()> {
         )?;
         WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
 
-        dark_menus();
         let settings = Settings::load();
         let show = if settings.pinned { 1.0 } else { 0.0 };
         let (screen, scale) = main_screen();
@@ -278,6 +287,11 @@ fn main() -> Result<()> {
             want_keys: false,
             keys: false,
             menu_open: false,
+            panel: None,
+            page: Page::Settings,
+            outputs: Vec::new(),
+            before: HWND::default(),
+            closed: Instant::now(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             display_on: true,
             on_battery: false,
@@ -378,9 +392,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 post(if power { POWER_SOURCE } else { DISPLAY_POWER }, setting.Data[0] as usize);
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-            OUTPUTS => outputs_menu(hwnd),
-            WM_RBUTTONUP => menu(hwnd, false),
-            TRAY if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => menu(hwnd, true),
+            OUTPUTS => menu(hwnd, Page::Outputs, false),
+            WM_RBUTTONUP => menu(hwnd, Page::Settings, false),
+            TRAY if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => menu(hwnd, Page::Settings, true),
             WM_DESTROY => {
                 watch_fullscreen(hwnd, ABM_REMOVE);
                 tray_icon(hwnd, NIM_DELETE, HICON::default());
@@ -778,13 +792,7 @@ impl App {
     fn mouse_move(&mut self, x: f32, y: f32) {
         if !self.inside {
             self.inside = true;
-            let mut track = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = unsafe { TrackMouseEvent(&mut track) };
+            track_leaving(self.hwnd);
             self.stop_timer(CLOSE);
             // A pointer just passing by should not open it.
             self.start_timer(OPEN, 90);
@@ -828,6 +836,9 @@ impl App {
     }
 
     fn press(&mut self, x: f32, y: f32) {
+        if self.panel.is_some() {
+            return self.close_panel(true); // a click beside a menu only closes it
+        }
         self.stop_timer(CLOSE); // or it could close under a second click
         self.start_opening();
         self.down = self.target(x, y).filter(|hit| *hit != Hit::Title);
@@ -1160,20 +1171,259 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> T {
     APP.with_borrow_mut(|app| f(app.as_mut().expect("the app outlives its window")))
 }
 
-/// Shows a menu that drops down from the notch, or pops up at the icon near the clock. Returns the
-/// chosen item, or 0.
-fn popup(hwnd: HWND, menu: HMENU, tray: bool) -> usize {
-    let before = unsafe { GetForegroundWindow() };
-    let at = with_app(|app| {
-        app.menu_open = true;
-        if tray {
-            return cursor();
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Settings,
+    /// The sound outputs, opened from the notch.
+    Outputs,
+    /// The same, opened from the settings, with a way back.
+    OutputSettings,
+}
+
+// What the rows of the menu do.
+const SHOW: usize = 1;
+const PIN: usize = 2;
+const DRAG: usize = 3;
+const VOLUME_KEYS_HERE: usize = 4;
+const APP_VOLUME: usize = 5;
+const SAVE_POWER: usize = 6;
+const AUTOSTART: usize = 7;
+const QUIT: usize = 8;
+const TO_OUTPUTS: usize = 9;
+const BACK: usize = 10;
+/// Rows from this number on are sound outputs.
+const FIRST_OUTPUT: usize = 100;
+
+impl App {
+    fn rows(&mut self, page: Page) -> Vec<Row> {
+        self.outputs = self.devices.outputs();
+        let current = self.devices.current();
+        let is_current = |o: &Output| current.as_ref() == Some(&o.id);
+        let row = |id, text: &str, kind| Row { id, text: text.into(), kind, gap: false };
+        if page == Page::Settings {
+            let now = self.outputs.iter().find(|o| is_current(o)).map_or("None", |o| &o.name);
+            // "Speakers (Realtek(R) Audio)" is too long here, and "Speakers" says enough.
+            let now = now.split(" (").next().unwrap_or(now).to_string();
+            let s = &self.settings;
+            let group = |row: Row| Row { gap: true, ..row };
+            return vec![
+                row(TO_OUTPUTS, "Output", Kind::More(now)),
+                group(row(SHOW, "Show notch", Kind::Toggle(s.enabled))),
+                row(PIN, "Pin at medium size", Kind::Toggle(s.pinned)),
+                row(DRAG, "Draggable", Kind::Toggle(s.draggable)),
+                group(row(VOLUME_KEYS_HERE, "Volume keys in notch", Kind::Toggle(s.volume_keys))),
+                row(APP_VOLUME, "App volume only", Kind::Toggle(s.app_volume)),
+                group(row(SAVE_POWER, "Battery saver", Kind::Toggle(s.save_power))),
+                row(AUTOSTART, "Start with Windows", Kind::Toggle(settings::starts_with_windows())),
+                group(row(QUIT, "Quit", Kind::Action)),
+            ];
         }
-        app.start_opening();
-        let form = render::form(1.0, 1.0, app.full.to, 0.0);
-        let at = app.corner(0);
-        POINT { y: at.y + ((form.h + 6.0) * app.renderer.scale) as i32, ..at }
+        let back = (page == Page::OutputSettings).then(|| row(BACK, "Settings", Kind::Back));
+        let outputs = self.outputs.iter().enumerate();
+        let outputs = outputs.map(|(i, o)| row(FIRST_OUTPUT + i, &o.name, Kind::Choice(is_current(o))));
+        back.into_iter().chain(outputs).collect()
+    }
+
+    fn open_panel(&mut self, page: Page, tray: bool) {
+        self.before = unsafe { GetForegroundWindow() };
+        let scale = self.renderer.scale;
+        let place = if tray {
+            let at = cursor();
+            Place::Above(POINT { y: at.y - (10.0 * scale) as i32, ..at })
+        } else {
+            self.start_opening();
+            Place::Below(self.below())
+        };
+        let rows = self.rows(page);
+        let accent = self.media.art.as_ref().map_or(media::PLAIN.0, |a| a.accent);
+        if let Ok(panel) = Panel::open(rows, scale, accent, place, Some(panel_events)) {
+            (self.panel, self.page, self.menu_open) = (Some(panel), page, true);
+        }
+    }
+
+    /// Just below the open notch, in its middle.
+    fn below(&self) -> POINT {
+        let form = render::form(1.0, 1.0, self.full.to, 0.0);
+        let at = self.corner(0);
+        POINT { y: at.y + ((form.h + 6.0) * self.renderer.scale) as i32, ..at }
+    }
+
+    fn show_page(&mut self, page: Page) {
+        let rows = self.rows(page);
+        self.page = page;
+        if let Some(panel) = &mut self.panel {
+            let _ = panel.show(rows);
+        }
+    }
+
+    /// Closes the menu. With `give_back`, typing goes on in the window from before.
+    fn close_panel(&mut self, give_back: bool) {
+        let Some(panel) = self.panel.take() else { return };
+        if give_back && unsafe { GetForegroundWindow() } == panel.hwnd {
+            let _ = unsafe { SetForegroundWindow(self.before) };
+        }
+        drop(panel);
+        self.outputs = Vec::new();
+        self.menu_closed();
+    }
+
+    fn menu_closed(&mut self) {
+        (self.menu_open, self.closed) = (false, Instant::now());
+        self.raise(); // opening the menu may have raised only the text layer
+        if !self.inside {
+            self.start_timer(CLOSE, 250);
+        }
+    }
+
+    /// Does what a row of the menu says.
+    fn choose(&mut self, id: usize) {
+        let s = &mut self.settings;
+        match id {
+            SHOW => self.enable(!self.settings.enabled),
+            PIN => {
+                s.pinned = !s.pinned;
+                self.show.to = 1.0;
+                self.linger();
+            }
+            DRAG => s.draggable = !s.draggable,
+            VOLUME_KEYS_HERE => s.volume_keys = !s.volume_keys,
+            APP_VOLUME => s.app_volume = !s.app_volume,
+            SAVE_POWER => s.save_power = !s.save_power,
+            AUTOSTART => settings::set_start_with_windows(!settings::starts_with_windows()),
+            QUIT => {
+                self.close_panel(true);
+                return post(WM_CLOSE, 0);
+            }
+            TO_OUTPUTS => return self.show_page(Page::OutputSettings),
+            BACK => return self.show_page(Page::Settings),
+            _ => {
+                let Some(output) = id.checked_sub(FIRST_OUTPUT).and_then(|i| self.outputs.get(i)) else { return };
+                let _ = self.devices.choose(&output.id);
+                self.update_audio();
+                self.dirty = true;
+                return match self.page {
+                    Page::OutputSettings => self.show_page(Page::Settings),
+                    _ => self.close_panel(true),
+                };
+            }
+        }
+        self.settings.save();
+        self.dirty = true;
+        self.show_page(Page::Settings);
+    }
+
+    /// Handles a message of the panel, or returns false to leave it to Windows.
+    fn on_panel(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+        let Some(panel) = &mut self.panel else { return false };
+        let under = |p: &Panel| panel::row_at(&p.rows, (lp.0 >> 16) as i16 as f32 / p.scale());
+        let mut chosen = None;
+        match msg {
+            WM_PAINT => panel.paint(),
+            WM_MOUSEMOVE => {
+                if panel.hot.is_none() {
+                    track_leaving(panel.hwnd);
+                }
+                panel.set_hot(under(panel));
+            }
+            MOUSE_LEAVE => panel.set_hot(None),
+            WM_LBUTTONUP | WM_RBUTTONUP => chosen = under(panel),
+            WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
+                VK_DOWN => panel.step(1),
+                VK_UP => panel.step(-1),
+                VK_RETURN | VK_SPACE => chosen = panel.hot,
+                VK_RIGHT => chosen = panel.hot.filter(|i| matches!(panel.rows[*i].kind, Kind::More(_))),
+                VK_LEFT | VK_ESCAPE if self.page == Page::OutputSettings => self.choose(BACK),
+                VK_ESCAPE => self.close_panel(true),
+                _ => return false,
+            },
+            // Clicked elsewhere, or switched to another window.
+            WM_ACTIVATE if wp.0 as u16 as u32 == WA_INACTIVE => self.close_panel(false),
+            _ => return false,
+        }
+        if let (Some(i), Some(panel)) = (chosen, &self.panel) {
+            self.choose(panel.rows[i].id);
+        }
+        true
+    }
+}
+
+extern "system" fn panel_events(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = APP.with(|app| {
+        app.try_borrow_mut()
+            .is_ok_and(|mut app| app.as_mut().is_some_and(|app| app.on_panel(msg, wp, lp)))
     });
+    if handled { LRESULT(0) } else { unsafe { DefWindowProcW(hwnd, msg, wp, lp) } }
+}
+
+/// Asks for a message when the pointer leaves a window.
+fn track_leaving(hwnd: HWND) {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    let _ = unsafe { TrackMouseEvent(&mut track) };
+}
+
+/// Opens the menu, or closes it if it is open.
+fn menu(hwnd: HWND, page: Page, tray: bool) {
+    let mut reader = windows_core::BOOL(0);
+    let _ = unsafe {
+        let out = Some(&mut reader as *mut _ as _);
+        SystemParametersInfoW(SPI_GETSCREENREADER, 0, out, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+    };
+    let open_native = with_app(|app| {
+        // A click on the icon near the clock first takes the keyboard from the menu, which closes it.
+        let just_closed = tray && app.closed.elapsed() < Duration::from_millis(300);
+        if app.menu_open {
+            app.close_panel(true);
+        } else if !just_closed && !reader.as_bool() {
+            app.open_panel(page, tray);
+        }
+        !app.menu_open && !just_closed && reader.as_bool()
+    });
+    if open_native {
+        native_menu(hwnd, page, tray);
+    }
+}
+
+/// Windows' own menu with the same rows, because screen readers cannot see into our panel.
+fn native_menu(hwnd: HWND, page: Page, tray: bool) {
+    fn build(rows: &[Row], app: &mut App) -> Result<HMENU> {
+        unsafe {
+            let menu = CreatePopupMenu()?;
+            for Row { id, text, kind, gap } in rows {
+                if *gap {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+                }
+                // An ampersand would underline the next letter.
+                let text = HSTRING::from(text.replace('&', "&&"));
+                match kind {
+                    Kind::More(_) => {
+                        let rows = app.rows(Page::Outputs);
+                        AppendMenuW(menu, MF_POPUP, build(&rows, app)?.0 as usize, &text)?;
+                    }
+                    Kind::Toggle(true) | Kind::Choice(true) => AppendMenuW(menu, MF_CHECKED, *id, &text)?,
+                    _ => AppendMenuW(menu, MF_STRING, *id, &text)?,
+                }
+            }
+            Ok(menu)
+        }
+    }
+    dark_menus();
+    let ready = with_app(|app| {
+        app.page = page;
+        let rows = app.rows(page);
+        let menu = build(&rows, app)?;
+        app.menu_open = true;
+        app.before = unsafe { GetForegroundWindow() };
+        if !tray {
+            app.start_opening();
+        }
+        Ok::<_, windows_core::Error>((menu, if tray { cursor() } else { app.below() }, app.before))
+    });
+    let Ok((menu, at, before)) = ready else { return };
     let chosen = unsafe {
         SetTimer(Some(hwnd), MENU, 30, None);
         // Without this the menu would not close when clicking elsewhere.
@@ -1188,99 +1438,10 @@ fn popup(hwnd: HWND, menu: HMENU, tray: bool) -> usize {
         chosen as usize
     };
     with_app(|app| {
-        app.menu_open = false;
-        app.raise(); // opening the menu raised only the text layer
-        if !app.inside {
-            app.start_timer(CLOSE, 250);
+        app.menu_closed();
+        if chosen != 0 {
+            app.choose(chosen);
         }
-    });
-    chosen
-}
-
-fn add_item(menu: HMENU, id: usize, on: bool, text: &str) {
-    let _ = unsafe { AppendMenuW(menu, if on { MF_CHECKED } else { MF_STRING }, id, &HSTRING::from(text)) };
-}
-
-/// Items from this number on are sound outputs.
-const FIRST_OUTPUT: usize = 100;
-
-fn list_outputs() -> Result<(HMENU, Vec<Output>)> {
-    let (outputs, current) = with_app(|app| (app.devices.outputs(), app.devices.current()));
-    let menu = unsafe { CreatePopupMenu()? };
-    for (i, output) in outputs.iter().enumerate() {
-        // An ampersand would underline the next letter.
-        let name = output.name.replace('&', "&&");
-        add_item(menu, FIRST_OUTPUT + i, current.as_ref() == Some(&output.id), &name);
-    }
-    Ok((menu, outputs))
-}
-
-fn choose_output(outputs: &[Output], chosen: usize) {
-    if let Some(output) = chosen.checked_sub(FIRST_OUTPUT).and_then(|i| outputs.get(i)) {
-        with_app(|app| {
-            let _ = app.devices.choose(&output.id);
-            app.update_audio();
-            app.dirty = true;
-        });
-    }
-}
-
-fn outputs_menu(hwnd: HWND) {
-    if with_app(|app| app.menu_open) {
-        return;
-    }
-    if let Ok((menu, outputs)) = list_outputs() {
-        choose_output(&outputs, popup(hwnd, menu, false));
-    }
-}
-
-fn menu(hwnd: HWND, tray: bool) {
-    // A click on the icon near the clock can arrive while a menu is open.
-    if with_app(|app| app.menu_open) {
-        return;
-    }
-    let (Ok(menu), Ok((sound, outputs))) = (unsafe { CreatePopupMenu() }, list_outputs()) else { return };
-    let auto = settings::starts_with_windows();
-    with_app(|app| {
-        let s = &app.settings;
-        add_item(menu, 1, s.enabled, "Show notch");
-        unsafe {
-            let empty = if outputs.is_empty() { MF_GRAYED } else { MF_POPUP };
-            let _ = AppendMenuW(menu, MF_POPUP | empty, sound.0 as usize, w!("Sound output"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        }
-        add_item(menu, 2, s.pinned, "Pin at medium size");
-        add_item(menu, 3, s.draggable, "Draggable");
-        add_item(menu, 4, s.volume_keys, "Volume keys show in notch");
-        add_item(menu, 5, s.app_volume, "Slider sets only the playing app");
-        add_item(menu, 6, s.save_power, "No motion on battery");
-        add_item(menu, 7, auto, "Start with Windows");
-        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
-        add_item(menu, 8, false, "Quit");
-    });
-    let chosen = popup(hwnd, menu, tray);
-    choose_output(&outputs, chosen);
-    if chosen == 8 {
-        let _ = unsafe { DestroyWindow(hwnd) };
-        return;
-    }
-    with_app(|app| {
-        let s = &mut app.settings;
-        match chosen {
-            1 => app.enable(!app.settings.enabled),
-            2 => {
-                s.pinned = !s.pinned;
-                app.show.to = 1.0;
-                app.linger();
-            }
-            3 => s.draggable = !s.draggable,
-            4 => s.volume_keys = !s.volume_keys,
-            5 => s.app_volume = !s.app_volume,
-            6 => s.save_power = !s.save_power,
-            7 => settings::set_start_with_windows(!auto),
-            _ => return,
-        }
-        app.settings.save();
     });
 }
 

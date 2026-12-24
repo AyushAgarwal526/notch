@@ -18,7 +18,8 @@ moves on the graphics chip; text and icons are drawn on the CPU, only when they 
 - The speaker or headphones icon lists the sound outputs, to switch between them.
 - On battery the bars and the colour stand still, which saves nearly all of the work.
 - With several players open, their icons switch between them. Long titles glide while you point at them.
-- Right-click it, or its icon near the clock, for settings: hide it, pin it at the medium size, let it
+- Right-click it, or its icon near the clock, for a small panel of settings. The arrow keys, Enter and
+  Escape work there too, and with a screen reader it is a standard Windows menu. You can hide the notch, pin it at the medium size, let it
   be dragged along the top edge, and more. If the icon is missing, look behind the taskbar's ^ arrow.
 
 ## Install or update

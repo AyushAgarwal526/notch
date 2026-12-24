@@ -263,7 +263,7 @@ fn clock(ticks: i64) -> String {
     }
 }
 
-const WHITE: [f32; 3] = [1.0; 3];
+pub const WHITE: [f32; 3] = [1.0; 3];
 const SPOTIFY: [f32; 3] = [0.114, 0.725, 0.329];
 const YOUTUBE: [f32; 3] = [1.0, 0.0, 0.0];
 
@@ -300,11 +300,18 @@ impl Drop for Renderer {
 }
 
 impl Renderer {
+    /// For the notch at its largest.
     pub fn new(scale: f32) -> Result<Self> {
+        // An even width, so that the middle falls between two pixels.
+        let width = ((OPEN.w / 2.0 + OPEN.ear) * scale).ceil() as u32 * 2 + 2;
+        let height = ((OPEN.h + MAX_SAG) * scale).ceil() as u32;
+        Self::sized(scale, width, height)
+    }
+
+    /// For anything else of this size, in pixels.
+    pub fn sized(scale: f32, width: u32, height: u32) -> Result<Self> {
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?; // the compositor reads outlines too
-            let width = ((OPEN.w / 2.0 + OPEN.ear) * scale).ceil() as u32 * 2 + 2;
-            let height = ((OPEN.h + MAX_SAG) * scale).ceil() as u32;
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let canvas =
@@ -468,6 +475,30 @@ impl Renderer {
             self.canvas.CopyPixels(&source, self.stride as u32, copy)?;
         }
         Ok((size, area))
+    }
+
+    /// Clears everything and lets `draw` fill it.
+    pub fn fill(&self, draw: impl FnOnce(&Self)) -> Result<()> {
+        unsafe {
+            self.target.BeginDraw();
+            self.target.Clear(None);
+            draw(self);
+            self.target.EndDraw(None, None)?;
+            let all = std::slice::from_raw_parts_mut(self.bits, self.stride * self.size.cy as usize);
+            self.canvas.CopyPixels(std::ptr::null(), self.stride as u32, all)
+        }
+    }
+
+    /// A box with round corners, or a pill or a dot if `r` is half its height.
+    pub fn block(&self, [left, top, right, bottom]: [f32; 4], r: f32, color: [f32; 3], a: f32) {
+        let block = rounded(rect(left, top, right, bottom), r);
+        unsafe { self.target.FillRoundedRectangle(&block, self.paint(color, a)) };
+    }
+
+    /// One line of the smaller text, cut short with an ellipsis if it does not fit.
+    pub fn label(&self, s: &str, left: f32, right: f32, cy: f32, at_end: bool, a: f32) {
+        let format = if at_end { &self.time_end } else { &self.artist };
+        self.text(s, format, rect(left, cy - 9.0, right, cy + 9.0), self.paint(WHITE, a));
     }
 
     fn paint(&self, [r, g, b]: [f32; 3], a: f32) -> &ID2D1SolidColorBrush {
@@ -773,7 +804,7 @@ impl Renderer {
         };
     }
 
-    fn glyph(&self, c: char, x: f32, y: f32, scale: f32, color: [f32; 3], alpha: f32) {
+    pub fn glyph(&self, c: char, x: f32, y: f32, scale: f32, color: [f32; 3], alpha: f32) {
         unsafe {
             let mut old = Matrix3x2::default();
             self.target.GetTransform(&mut old);
