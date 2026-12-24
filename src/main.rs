@@ -5,6 +5,8 @@
 mod apps;
 mod audio;
 mod glass;
+#[cfg(test)]
+mod icon;
 mod media;
 mod render;
 mod settings;
@@ -20,14 +22,14 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
-use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_core::{PCSTR, PCWSTR, Result, w};
+use windows_core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
-use audio::{Audio, BARS, Devices, Volume};
+use audio::{Audio, BARS, Devices, Output, Volume};
 use glass::Glass;
 use media::{Cmd, MEDIA, Media};
 use render::{Hit, Part, Renderer, View, mix};
@@ -43,6 +45,8 @@ const FULLSCREEN: u32 = WM_APP + 3;
 const APPBAR: u32 = WM_APP + 4;
 const TURN_ON: u32 = WM_APP + 5;
 const TRAY: u32 = WM_APP + 6;
+const POWER_SOURCE: u32 = WM_APP + 7;
+const OUTPUTS: u32 = WM_APP + 8;
 const MOUSE_LEAVE: u32 = 0x02A3; // WM_MOUSELEAVE
 
 // Timers.
@@ -52,6 +56,7 @@ const REST: usize = 3;
 /// Keeps things moving while the menu runs its own message loop.
 const MENU: usize = 4;
 const POP: usize = 5;
+const KEYS: usize = 6;
 
 /// How long the medium notch stays after a song starts or the pointer leaves, in milliseconds.
 const SHOW_FOR: u32 = 10_000;
@@ -61,6 +66,9 @@ const STOPPED_FOR: u32 = 1_500;
 const POP_FOR: u32 = 1_500;
 /// One press of a volume key, or one click of the wheel, like in Windows.
 const VOLUME_STEP: f32 = 0.02;
+const VOLUME_KEYS: [VIRTUAL_KEY; 3] = [VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP];
+/// What the bars look like on battery, where they do not move.
+const STILL: [f32; BARS] = [0.4, 0.75, 0.5, 0.95, 0.6, 0.85, 0.35, 0.55];
 
 /// How often the open player's clock, seek bar and volume are brought up to date.
 const PROGRESS: Duration = Duration::from_millis(250);
@@ -175,12 +183,14 @@ struct App {
     was_live: bool,
     /// Since when the pointer is on a title that does not fit, and by how much.
     gliding: Option<(Instant, f32)>,
-    /// Whether the volume keys are ours.
+    /// Whether we want the volume keys, and whether Windows gave them to us.
+    want_keys: bool,
     keys: bool,
     menu_open: bool,
     /// Sent by Windows when the taskbar restarts and has forgotten us.
     taskbar_created: u32,
     display_on: bool,
+    on_battery: bool,
     fullscreen: bool,
 }
 
@@ -260,10 +270,12 @@ fn main() -> Result<()> {
             grab: None,
             was_live: false,
             gliding: None,
+            want_keys: false,
             keys: false,
             menu_open: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             display_on: true,
+            on_battery: false,
             // Windows only reports changes, so ask once whether we start behind one.
             fullscreen: SHQueryUserNotificationState()
                 .is_ok_and(|s| [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&s)),
@@ -275,11 +287,10 @@ fn main() -> Result<()> {
         APP.set(Some(app));
 
         watch_fullscreen(hwnd, ABM_NEW);
-        let _ = RegisterPowerSettingNotification(
-            HANDLE(hwnd.0),
-            &GUID_CONSOLE_DISPLAY_STATE,
-            DEVICE_NOTIFY_WINDOW_HANDLE,
-        );
+        // Windows also reports the current state right away.
+        for setting in [&GUID_CONSOLE_DISPLAY_STATE, &GUID_ACDC_POWER_SOURCE] {
+            let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), setting, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
 
         loop {
             if !pump() {
@@ -354,9 +365,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             APPBAR if wp.0 as u32 == ABN_FULLSCREENAPP => post(FULLSCREEN, lp.0 as usize),
             WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
                 let setting = &*(lp.0 as *const POWERBROADCAST_SETTING);
-                post(DISPLAY_POWER, setting.Data[0] as usize);
+                let power = setting.PowerSetting == GUID_ACDC_POWER_SOURCE;
+                post(if power { POWER_SOURCE } else { DISPLAY_POWER }, setting.Data[0] as usize);
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            OUTPUTS => outputs_menu(hwnd),
             WM_RBUTTONUP => menu(hwnd, false),
             TRAY if matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => menu(hwnd, true),
             WM_DESTROY => {
@@ -390,7 +403,16 @@ impl App {
 
     /// Whether the bars have something to show. If not, nothing listens and nothing is drawn.
     fn live(&self) -> bool {
+        self.playing_in_view() && !self.saving()
+    }
+
+    fn playing_in_view(&self) -> bool {
         self.media.playing && self.visible() && self.showing() && !self.popped
+    }
+
+    /// On battery nothing moves by itself.
+    fn saving(&self) -> bool {
+        self.on_battery && self.settings.save_power
     }
 
     /// Handles a message, or returns false to leave it to Windows.
@@ -446,6 +468,7 @@ impl App {
             DISPLAY_POWER => {
                 self.display_on = wp.0 != 0;
             }
+            POWER_SOURCE => self.on_battery = wp.0 != 0,
             FULLSCREEN => {
                 self.fullscreen = wp.0 != 0;
                 self.show_windows();
@@ -515,26 +538,45 @@ impl App {
     /// Takes the volume keys while the notch can show the level, and gives them back otherwise.
     fn update_keys(&mut self) {
         let want = self.settings.volume_keys && self.visible();
-        if want != self.keys {
-            self.keys = want;
-            for key in [VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP] {
-                let (hwnd, id) = (Some(self.hwnd), key.0 as i32);
-                unsafe {
-                    let _ = if want {
-                        RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(0), key.0 as u32)
-                    } else {
-                        UnregisterHotKey(hwnd, id)
-                    };
-                }
+        if want != self.want_keys {
+            self.want_keys = want;
+            if !want {
+                self.release_keys();
+            } else if !self.take_keys() {
+                // Right after an update the previous copy can still have them.
+                self.start_timer(KEYS, 1000);
             }
         }
     }
 
+    /// Tries to get the volume keys. Another program may have them.
+    fn take_keys(&mut self) -> bool {
+        if self.want_keys && !self.keys {
+            let take = |key: VIRTUAL_KEY| unsafe {
+                RegisterHotKey(Some(self.hwnd), key.0 as i32, HOT_KEY_MODIFIERS(0), key.0 as u32).is_ok()
+            };
+            self.keys = VOLUME_KEYS.into_iter().all(take);
+            if !self.keys {
+                self.release_keys();
+            }
+        }
+        self.keys
+    }
+
+    fn release_keys(&mut self) {
+        self.keys = false;
+        for key in VOLUME_KEYS {
+            let _ = unsafe { UnregisterHotKey(Some(self.hwnd), key.0 as i32) };
+        }
+    }
+
     fn add_tray_icon(&self) {
-        let side = unsafe { GetSystemMetrics(SM_CXSMICON) };
-        if let Ok(icon) = self.renderer.tray_icon(side) {
-            tray_icon(self.hwnd, NIM_ADD, icon);
-            let _ = unsafe { DestroyIcon(icon) }; // Windows keeps a copy
+        unsafe {
+            let side = GetSystemMetrics(SM_CXSMICON);
+            let this = GetModuleHandleW(None).ok().map(HINSTANCE::from);
+            // Resource 1 is the app's icon, see `icon`. Shared icons are not ours to free.
+            let icon = LoadImageW(this, PCWSTR(1 as _), IMAGE_ICON, side, side, LR_SHARED);
+            tray_icon(self.hwnd, NIM_ADD, HICON(icon.unwrap_or_default().0));
         }
     }
 
@@ -656,6 +698,9 @@ impl App {
             REST if self.open.to == 0.0 && !self.settings.pinned => self.show.to = 0.0,
             POP if self.popped && self.open.to == 0.0 => self.show.to = 0.0,
             POP => self.pop.to = 0.0,
+            KEYS => {
+                self.take_keys();
+            }
             _ => {}
         }
     }
@@ -665,6 +710,7 @@ impl App {
             self.open.to = 1.0;
             self.raise();
             self.send(Cmd::Watch(true));
+            self.take_keys();
             self.pop.to = 0.0;
             self.popped = false;
             self.update_audio();
@@ -773,6 +819,7 @@ impl App {
             Hit::Spotify => apps::open("spotify:"),
             Hit::YouTube => apps::open("https://www.youtube.com/"),
             Hit::Player(i) => self.send(Cmd::Pick(i)),
+            Hit::Output => post(OUTPUTS, 0), // a menu runs its own loop, so not from in here
             Hit::Scope => {
                 self.settings.app_volume = !self.settings.app_volume;
                 self.settings.save();
@@ -816,16 +863,22 @@ impl App {
         let now = Instant::now();
 
         // After the music stops, the bars and the colour still need a moment to settle.
-        let settling = self.flow > 0.0 || self.bars.iter().any(|b| *b > 0.0);
+        let still = self.saving() && self.playing_in_view();
+        if still && self.bars != STILL {
+            (self.bars, self.flow, self.dirty) = (STILL, 0.0, true);
+        }
+        let settling = !still && (self.flow > 0.0 || self.bars.iter().any(|b| *b > 0.0));
         let live = playing || (settling && self.showing());
         let open = self.open.x > 0.0;
         if (live || open) && now - self.checked >= DEVICE_CHECK {
             self.update_audio();
         }
         let mut part = None;
-        if open && now - self.progressed >= PROGRESS {
+        // On battery once a second is enough.
+        let progress = if self.saving() { 4 * PROGRESS } else { PROGRESS };
+        if open && now - self.progressed >= progress {
             self.progressed = now;
-            part = Some(Part::Progress);
+            part = self.media.active.then_some(Part::Progress);
             let before = self.volume();
             if let Some(audio) = &mut self.audio {
                 audio.refresh();
@@ -898,7 +951,7 @@ impl App {
             let left = FRAME.saturating_sub(self.sampled.elapsed());
             Wait::For(left.as_millis() as u32 + 1)
         } else if self.open.x > 0.0 {
-            Wait::For(PROGRESS.as_millis() as u32)
+            Wait::For(progress.as_millis() as u32)
         } else {
             Wait::Idle
         }
@@ -937,6 +990,7 @@ impl App {
             system: self.audio.as_ref().map_or(Volume::default(), |a| a.system),
             own: self.audio.as_ref().and_then(|a| a.own.as_ref()).map(|own| own.volume),
             use_own: self.settings.app_volume,
+            headphones: self.audio.as_ref().is_some_and(|a| a.headphones),
             glide: self.gliding.map_or(0.0, |(since, by)| glide(since.elapsed().as_secs_f32(), by)),
             pop: self.pop.x,
             show: self.show.x,
@@ -1042,36 +1096,25 @@ fn dark_menus() {
     }
 }
 
-/// The settings, dropping down from the notch or popping up at the icon near the clock.
-fn menu(hwnd: HWND, tray: bool) {
-    let with = |f: &mut dyn FnMut(&mut App)| APP.with_borrow_mut(|app| app.as_mut().map(f));
-    let (mut at, mut checks) = (cursor(), [false; 5]);
-    with(&mut |app| {
+/// Runs `f` on the app. Menus have their own message loop, so nothing may hold the app meanwhile.
+fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> T {
+    APP.with_borrow_mut(|app| f(app.as_mut().expect("the app outlives its window")))
+}
+
+/// Shows a menu that drops down from the notch, or pops up at the icon near the clock. Returns the
+/// chosen item, or 0.
+fn popup(hwnd: HWND, menu: HMENU, tray: bool) -> usize {
+    let at = with_app(|app| {
         app.menu_open = true;
-        if !tray {
-            app.start_opening();
-            let form = render::form(1.0, 1.0, app.full.to, 0.0);
-            at = app.corner(0);
-            at.y += ((form.h + 6.0) * app.renderer.scale) as i32;
+        if tray {
+            return cursor();
         }
-        let s = &app.settings;
-        checks = [s.enabled, s.pinned, s.draggable, s.volume_keys, s.app_volume];
+        app.start_opening();
+        let form = render::form(1.0, 1.0, app.full.to, 0.0);
+        let at = app.corner(0);
+        POINT { y: at.y + ((form.h + 6.0) * app.renderer.scale) as i32, ..at }
     });
-    let auto = settings::starts_with_windows();
     let chosen = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let item = |id, on, text| {
-            let _ = AppendMenuW(menu, if on { MF_CHECKED } else { MF_STRING }, id, text);
-        };
-        item(1, checks[0], w!("Show notch"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        item(2, checks[1], w!("Pin at medium size"));
-        item(3, checks[2], w!("Draggable"));
-        item(4, checks[3], w!("Volume keys show in notch"));
-        item(5, checks[4], w!("Slider sets only the playing app"));
-        item(6, auto, w!("Start with Windows"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        item(7, false, w!("Quit"));
         SetTimer(Some(hwnd), MENU, 30, None);
         // Without this the menu would not close when clicking elsewhere.
         let _ = SetForegroundWindow(hwnd);
@@ -1079,17 +1122,81 @@ fn menu(hwnd: HWND, tray: bool) {
         let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | place, at.x, at.y, None, hwnd, None).0;
         let _ = KillTimer(Some(hwnd), MENU);
         let _ = DestroyMenu(menu);
-        chosen
+        chosen as usize
     };
-    with(&mut |app| {
+    with_app(|app| {
         app.menu_open = false;
         app.raise(); // opening the menu raised only the text layer
         if !app.inside {
             app.start_timer(CLOSE, 250);
         }
+    });
+    chosen
+}
+
+fn add_item(menu: HMENU, id: usize, on: bool, text: &str) {
+    let _ = unsafe { AppendMenuW(menu, if on { MF_CHECKED } else { MF_STRING }, id, &HSTRING::from(text)) };
+}
+
+/// Items from this number on are sound outputs.
+const FIRST_OUTPUT: usize = 100;
+
+fn list_outputs() -> Result<(HMENU, Vec<Output>)> {
+    let (outputs, current) = with_app(|app| (app.devices.outputs(), app.devices.current()));
+    let menu = unsafe { CreatePopupMenu()? };
+    for (i, output) in outputs.iter().enumerate() {
+        // An ampersand would underline the next letter.
+        let name = output.name.replace('&', "&&");
+        add_item(menu, FIRST_OUTPUT + i, current.as_ref() == Some(&output.id), &name);
+    }
+    Ok((menu, outputs))
+}
+
+fn choose_output(outputs: &[Output], chosen: usize) {
+    if let Some(output) = chosen.checked_sub(FIRST_OUTPUT).and_then(|i| outputs.get(i)) {
+        with_app(|app| {
+            let _ = app.devices.choose(&output.id);
+            app.update_audio();
+            app.dirty = true;
+        });
+    }
+}
+
+fn outputs_menu(hwnd: HWND) {
+    if let Ok((menu, outputs)) = list_outputs() {
+        choose_output(&outputs, popup(hwnd, menu, false));
+    }
+}
+
+fn menu(hwnd: HWND, tray: bool) {
+    let (Ok(menu), Ok((sound, outputs))) = (unsafe { CreatePopupMenu() }, list_outputs()) else { return };
+    let auto = settings::starts_with_windows();
+    with_app(|app| {
+        let s = &app.settings;
+        add_item(menu, 1, s.enabled, "Show notch");
+        unsafe {
+            let _ = AppendMenuW(menu, MF_POPUP, sound.0 as usize, w!("Sound output"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
+        add_item(menu, 2, s.pinned, "Pin at medium size");
+        add_item(menu, 3, s.draggable, "Draggable");
+        add_item(menu, 4, s.volume_keys, "Volume keys show in notch");
+        add_item(menu, 5, s.app_volume, "Slider sets only the playing app");
+        add_item(menu, 6, s.save_power, "No motion on battery");
+        add_item(menu, 7, auto, "Start with Windows");
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
+        add_item(menu, 8, false, "Quit");
+    });
+    let chosen = popup(hwnd, menu, tray);
+    choose_output(&outputs, chosen);
+    if chosen == 8 {
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return;
+    }
+    with_app(|app| {
         let s = &mut app.settings;
         match chosen {
-            1 => app.enable(!checks[0]),
+            1 => app.enable(!app.settings.enabled),
             2 => {
                 s.pinned = !s.pinned;
                 app.show.to = 1.0;
@@ -1098,14 +1205,12 @@ fn menu(hwnd: HWND, tray: bool) {
             3 => s.draggable = !s.draggable,
             4 => s.volume_keys = !s.volume_keys,
             5 => s.app_volume = !s.app_volume,
-            6 => settings::set_start_with_windows(!auto),
+            6 => s.save_power = !s.save_power,
+            7 => settings::set_start_with_windows(!auto),
             _ => return,
         }
         app.settings.save();
     });
-    if chosen == 7 {
-        let _ = unsafe { DestroyWindow(hwnd) };
-    }
 }
 
 #[cfg(test)]

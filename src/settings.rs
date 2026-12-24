@@ -16,6 +16,8 @@ pub struct Settings {
     pub app_volume: bool,
     /// The volume keys show the level in the notch instead of in Windows' pop-up.
     pub volume_keys: bool,
+    /// On battery, the bars and the colour stand still.
+    pub save_power: bool,
     /// Distance from the middle of the screen, in 1/10000 of its width.
     pub place: i32,
 }
@@ -28,6 +30,7 @@ impl Settings {
             enabled: read(KEY, w!("Enabled"), 1) != 0,
             app_volume: read(KEY, w!("AppVolume"), 0) != 0,
             volume_keys: read(KEY, w!("VolumeKeys"), 1) != 0,
+            save_power: read(KEY, w!("SavePower"), 1) != 0,
             place: (read(KEY, w!("Place"), 0) as i32).clamp(-5000, 5000),
         }
     }
@@ -38,6 +41,7 @@ impl Settings {
         write(w!("Enabled"), self.enabled as u32);
         write(w!("AppVolume"), self.app_volume as u32);
         write(w!("VolumeKeys"), self.volume_keys as u32);
+        write(w!("SavePower"), self.save_power as u32);
         write(w!("Place"), self.place as u32);
     }
 }

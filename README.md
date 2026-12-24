@@ -15,6 +15,8 @@ moves on the graphics chip; text and icons are drawn on the CPU, only when they 
 - It hides behind full-screen apps and stops drawing when the display is off.
 - Scroll on it to change the volume. The app icon next to the volume slider switches the slider to
   that app's own volume. The volume keys show the level in the notch instead of in Windows' pop-up.
+- The speaker or headphones icon lists the sound outputs, to switch between them.
+- On battery the bars and the colour stand still, which saves nearly all of the work.
 - With several players open, their icons switch between them. Long titles glide while you point at them.
 - Right-click it, or its icon near the clock, for settings: hide it, pin it at the medium size, let it
   be dragged along the top edge, and more. If the icon is missing, look behind the taskbar's ^ arrow.
@@ -34,3 +36,4 @@ Right-click the notch, untick "Start with Windows", choose "Quit", then delete
 
     cargo test
     cargo test preview -- --ignored    # draws every state to target/preview.bmp
+    cargo test make_icon -- --ignored  # makes the icon again after a change in src/icon.rs

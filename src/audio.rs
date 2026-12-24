@@ -1,13 +1,16 @@
-//! System and app volume, and the live bars computed from whatever the speakers are playing.
+//! Outputs, system and app volume, and the live bars computed from whatever the speakers are playing.
 //! Subscribing to volume or device changes, or just holding a stopped stream, wakes the process for
 //! every other app's audio activity (50 times a second on one laptop). So the caller asks for the
 //! volume when it matters, and the stream exists only while something plays. Once a stream has been
 //! opened, Windows keeps some of those wakeups coming until the process exits.
 
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows_core::{Interface, Result};
+use windows::Win32::System::Com::StructuredStorage::*;
+use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows_core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Result, interface};
 
 use crate::apps;
 
@@ -27,11 +30,43 @@ impl Devices {
         unsafe { id(&self.0.GetDefaultAudioEndpoint(eRender, eConsole).ok()?).ok() }
     }
 
+    /// All connected outputs.
+    pub fn outputs(&self) -> Vec<Output> {
+        let list = || -> Result<Vec<Output>> {
+            unsafe {
+                let all = self.0.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+                (0..all.GetCount()?)
+                    .map(|i| {
+                        let device = all.Item(i)?;
+                        let name = PropVariantToStringAlloc(&property(&device, &PKEY_Device_FriendlyName)?)?;
+                        Ok(Output { id: id(&device)?, name: take(name) })
+                    })
+                    .collect()
+            }
+        };
+        list().unwrap_or_default()
+    }
+
+    /// Makes an output the default, for everything but calls.
+    pub fn choose(&self, id: &str) -> Result<()> {
+        // From the CLSID of the Sound settings' own object.
+        const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+        unsafe {
+            let policy: IPolicyConfig = CoCreateInstance(&POLICY, None, CLSCTX_ALL)?;
+            let id = HSTRING::from(id);
+            policy.set_default(PCWSTR(id.as_ptr()), eConsole).ok()?;
+            policy.set_default(PCWSTR(id.as_ptr()), eMultimedia).ok()
+        }
+    }
+
     pub fn open(&self) -> Result<Audio> {
         unsafe {
             let device = self.0.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let form = property(&device, &PKEY_AudioEndpoint_FormFactor);
+            let form = form.map_or(0, |form| PropVariantToUInt32WithDefault(&form, 0) as i32);
             let mut audio = Audio {
                 id: id(&device)?,
+                headphones: [Headphones.0, Headset.0].contains(&form),
                 volume: device.Activate(CLSCTX_ALL, None)?,
                 device,
                 capture: None,
@@ -46,17 +81,49 @@ impl Devices {
     }
 }
 
+pub struct Output {
+    pub id: String,
+    pub name: String,
+}
+
+/// Windows has no public way to change the default output, so this is what its own settings use.
+/// Volume mixers have relied on it for many years.
+#[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: IUnknown {
+    // Only the last one is used; the others hold its place.
+    unsafe fn unused0(&self) -> HRESULT;
+    unsafe fn unused1(&self) -> HRESULT;
+    unsafe fn unused2(&self) -> HRESULT;
+    unsafe fn unused3(&self) -> HRESULT;
+    unsafe fn unused4(&self) -> HRESULT;
+    unsafe fn unused5(&self) -> HRESULT;
+    unsafe fn unused6(&self) -> HRESULT;
+    unsafe fn unused7(&self) -> HRESULT;
+    unsafe fn unused8(&self) -> HRESULT;
+    unsafe fn unused9(&self) -> HRESULT;
+    unsafe fn set_default(&self, id: PCWSTR, role: ERole) -> HRESULT;
+}
+
+unsafe fn property(device: &IMMDevice, key: &PROPERTYKEY) -> Result<PROPVARIANT> {
+    unsafe { device.OpenPropertyStore(STGM_READ)?.GetValue(key) }
+}
+
 unsafe fn id(device: &IMMDevice) -> Result<String> {
+    unsafe { device.GetId().map(|id| take(id)) }
+}
+
+/// Copies a text that Windows allocated for us, and frees it.
+unsafe fn take(raw: PWSTR) -> String {
     unsafe {
-        let raw = device.GetId()?;
-        let id = String::from_utf16_lossy(raw.as_wide());
+        let text = String::from_utf16_lossy(raw.as_wide());
         CoTaskMemFree(Some(raw.as_ptr().cast()));
-        Ok(id)
+        text
     }
 }
 
 pub struct Audio {
     pub id: String,
+    pub headphones: bool,
     device: IMMDevice,
     volume: IAudioEndpointVolume,
     capture: Option<(IAudioClient, IAudioCaptureClient)>,
@@ -259,6 +326,39 @@ impl Bank {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_outputs_with_the_current_one_among_them() {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let devices = Devices::new().unwrap();
+        let Some(current) = devices.current() else { return }; // no sound on this machine
+        let outputs = devices.outputs();
+        assert!(outputs.iter().any(|o| o.id == current));
+        assert!(outputs.iter().all(|o| !o.name.is_empty()));
+    }
+
+    #[test]
+    #[ignore = "prints how long things take"]
+    fn timing() {
+        use std::time::Instant;
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let devices = Devices::new().unwrap();
+        for _ in 0..3 {
+            let t = Instant::now();
+            let _ = devices.current();
+            let current = t.elapsed();
+            let mut audio = devices.open().unwrap();
+            let open = t.elapsed() - current;
+            let t = Instant::now();
+            audio.listen(true);
+            let listen = t.elapsed();
+            let t = Instant::now();
+            let n = devices.outputs().len();
+            println!("current {current:?}, open {open:?}, listen {listen:?}, {n} outputs {:?}", t.elapsed());
+        }
+    }
 
     #[test]
     fn a_tone_moves_its_own_band_and_silence_drops_the_bars() {

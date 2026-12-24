@@ -13,7 +13,6 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 use windows_core::{PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -61,6 +60,8 @@ pub enum Hit {
     Player(usize),
     /// Switches the slider between the system's and the app's volume.
     Scope,
+    /// Lists the sound outputs.
+    Output,
     Spotify,
     YouTube,
 }
@@ -69,7 +70,12 @@ pub enum Hit {
 fn buttons(m: &Media) -> Vec<(Hit, f32, f32)> {
     if !m.active {
         let y = IDLE.h / 2.0;
-        return vec![(Hit::Spotify, 21.0, y), (Hit::YouTube, 48.0, y), (Hit::Mute, 90.0, y)];
+        return vec![
+            (Hit::Spotify, 21.0, y),
+            (Hit::YouTube, 48.0, y),
+            (Hit::Mute, 86.0, y),
+            (Hit::Output, IDLE.w - PAD - 6.0, y),
+        ];
     }
     let mut row = vec![Hit::Prev, Hit::Play, Hit::Next];
     if m.can_shuffle || m.can_repeat {
@@ -79,9 +85,10 @@ fn buttons(m: &Media) -> Vec<(Hit, f32, f32)> {
     let mut all: Vec<_> = row
         .into_iter()
         .enumerate()
-        .map(|(i, hit)| (hit, 17.0 + 25.0 * i as f32, BUTTON_ROW))
+        .map(|(i, hit)| (hit, 17.0 + 23.0 * i as f32, BUTTON_ROW))
         .collect();
-    all.push((Hit::Mute, 152.0, BUTTON_ROW));
+    all.push((Hit::Mute, 137.0, BUTTON_ROW));
+    all.push((Hit::Output, RIGHT - 26.0, BUTTON_ROW));
     all.push((Hit::Scope, RIGHT - 6.0, BUTTON_ROW));
     // With several players open, their icons sit above the bars, like tabs.
     for (i, player) in shown_players(m).rev().enumerate() {
@@ -119,9 +126,9 @@ fn line(slider: Hit, m: &Media) -> (f32, f32, f32) {
         };
         (PAD + label, RIGHT - label, SEEK_ROW)
     } else if m.active {
-        (167.0, RIGHT - 19.0, BUTTON_ROW)
+        (151.0, RIGHT - 39.0, BUTTON_ROW)
     } else {
-        (105.0, IDLE.w - PAD, IDLE.h / 2.0)
+        (100.0, IDLE.w - PAD - 19.0, IDLE.h / 2.0)
     }
 }
 
@@ -129,7 +136,7 @@ fn line(slider: Hit, m: &Media) -> (f32, f32, f32) {
 pub fn hit(m: &Media, x: f32, y: f32) -> Option<Hit> {
     let on = |slider| {
         let (left, right, cy) = line(slider, m);
-        x >= left - 6.0 && x <= right + 6.0 && (y - cy).abs() <= 7.0
+        x >= left - 4.0 && x <= right + 4.0 && (y - cy).abs() <= 7.0
     };
     let inside = |from: f32| from <= PAD + COVER && from >= PAD;
     if m.active && on(Hit::Seek) {
@@ -139,10 +146,12 @@ pub fn hit(m: &Media, x: f32, y: f32) -> Option<Hit> {
     } else if m.active && inside(x) && inside(y) {
         Some(Hit::Cover)
     } else {
-        let near = |&(_, cx, cy): &(Hit, f32, f32)| (x - cx).abs() <= BUTTON && (y - cy).abs() <= BUTTON;
+        // Where two are close together, the nearer one counts.
+        let away = |b: &(Hit, f32, f32)| (x - b.1).abs().max((y - b.2).abs());
         let (left, right) = title_place(m);
         let title = m.active && x >= left && x <= right && y > 9.0 && y < 31.0;
-        let button = buttons(m).into_iter().find(near).map(|(hit, ..)| hit);
+        let near = buttons(m).into_iter().filter(|b| away(b) <= BUTTON);
+        let button = near.min_by(|a, b| away(a).total_cmp(&away(b))).map(|(hit, ..)| hit);
         button.or(title.then_some(Hit::Title))
     }
 }
@@ -178,6 +187,8 @@ pub struct View<'a> {
     /// The app's own volume, if it has one, and whether the slider sets that.
     pub own: Option<Volume>,
     pub use_own: bool,
+    /// Whether the output is headphones.
+    pub headphones: bool,
     /// How far a long title has moved, in DIPs.
     pub glide: f32,
     /// 1 shows the volume in the medium notch, after a volume key.
@@ -410,6 +421,9 @@ impl Renderer {
             right: px(self.clip.right + left, size.cx).ceil() as i32,
             bottom: px(self.clip.bottom, size.cy).ceil() as i32,
         };
+        if area.right <= area.left || area.bottom <= area.top {
+            return Ok((size, area)); // the notch is too small to show this part
+        }
 
         self.load_cover(v.media.art.as_ref())?;
         let accent = v.media.art.as_ref().map_or(PLAIN.0, |a| a.accent);
@@ -592,37 +606,6 @@ impl Renderer {
         }
     }
 
-    /// The icon for the taskbar's corner: bars on a dark tile, `side` pixels square.
-    pub fn tray_icon(&self, side: i32) -> Result<HICON> {
-        let k = side as f32 / 16.0 / self.scale;
-        let mut pixels = vec![0u8; (side * side * 4) as usize];
-        unsafe {
-            let t = &self.target;
-            t.BeginDraw();
-            t.SetTransform(&Matrix3x2::scale(k, k));
-            t.Clear(None);
-            t.FillRoundedRectangle(&rounded(rect(0.0, 0.0, 16.0, 16.0), 4.5), self.paint([0.09; 3], 1.0));
-            for (x, half) in [(3.0, 1.75), (6.0, 4.5), (9.0, 3.0), (12.0, 1.25)] {
-                let bar = rounded(rect(x, 8.0 - half, x + 1.6, 8.0 + half), 0.8);
-                t.FillRoundedRectangle(&bar, self.paint(WHITE, 1.0));
-            }
-            t.EndDraw(None, None)?;
-            let area = WICRect { X: 0, Y: 0, Width: side, Height: side };
-            self.canvas.CopyPixels(&area, side as u32 * 4, &mut pixels)?;
-            let color = CreateBitmap(side, side, 1, 32, Some(pixels.as_ptr().cast()));
-            let mask = CreateBitmap(side, side, 1, 1, None);
-            let icon = CreateIconIndirect(&ICONINFO {
-                fIcon: true.into(),
-                hbmColor: color,
-                hbmMask: mask,
-                ..Default::default()
-            });
-            let _ = DeleteObject(color.into());
-            let _ = DeleteObject(mask.into());
-            icon
-        }
-    }
-
     fn draw_player(&self, v: &View, accent: [f32; 3], a: f32) {
         let m = v.media;
         if !m.active {
@@ -687,6 +670,7 @@ impl Renderer {
                 Hit::Next => glyph('\u{F8AD}', WHITE),
                 Hit::Play => glyph(if m.playing { '\u{F8AE}' } else { '\u{F5B0}' }, WHITE),
                 Hit::Mute => glyph(if volume.muted { '\u{E74F}' } else { '\u{E767}' }, WHITE),
+                Hit::Output => glyph(if v.headphones { '\u{E7F6}' } else { '\u{E7F5}' }, WHITE),
                 Hit::Shuffle => mode('\u{E8B1}', m.shuffle),
                 Hit::Repeat if m.repeat == Repeat::Track => mode('\u{E8ED}', true),
                 Hit::Repeat => mode('\u{E8EE}', m.repeat == Repeat::List),
@@ -845,14 +829,14 @@ mod tests {
     fn each_app_gets_its_own_buttons() {
         let row = |m: &Media| buttons(m).into_iter().map(|b| b.0).collect::<Vec<_>>();
         use Hit::*;
-        assert_eq!(row(&spotify()), [Shuffle, Prev, Play, Next, Repeat, Mute, Scope]);
+        assert_eq!(row(&spotify()), [Shuffle, Prev, Play, Next, Repeat, Mute, Output, Scope]);
         let youtube = Media { can_shuffle: false, can_repeat: false, ..spotify() };
-        assert_eq!(row(&youtube), [Prev, Play, Next, Mute, Scope]);
+        assert_eq!(row(&youtube), [Prev, Play, Next, Mute, Output, Scope]);
         let two = Media { players: players(2), ..spotify() };
         assert!(row(&two).ends_with(&[Scope, Player(1), Player(0)]));
         let many = Media { players: players(5), current: 4, ..spotify() };
         assert!(row(&many).ends_with(&[Scope, Player(4), Player(3), Player(2)]));
-        assert_eq!(row(&Media::default()), [Spotify, YouTube, Mute]);
+        assert_eq!(row(&Media::default()), [Spotify, YouTube, Mute, Output]);
     }
 
     #[test]
@@ -889,6 +873,7 @@ mod tests {
                     system: Volume::default(),
                     own: None,
                     use_own: false,
+                    headphones: false,
                     glide: 0.0,
                     pop: 0.0,
                     show,
@@ -907,6 +892,40 @@ mod tests {
     }
 
     #[test]
+    fn every_part_can_be_drawn_in_every_state() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let mut r = Renderer::new(1.25).unwrap();
+        for media in [Media::default(), spotify()] {
+            for step in 0..=40 {
+                let t = step as f32 / 20.0;
+                // From the tab to the medium size, and on to the open one.
+                let (show, open) = (t.min(1.0), (t - 1.0).max(0.0));
+                for full in [0.0, 0.5, 1.0] {
+                    for part in [Part::All, Part::Title, Part::Progress] {
+                        let v = View {
+                            media: &media,
+                            position: 0,
+                            system: Volume::default(),
+                            own: None,
+                            use_own: false,
+                            headphones: false,
+                            glide: 3.0,
+                            pop: 0.0,
+                            show,
+                            open,
+                            full,
+                            sag: 0.0,
+                            hot: None,
+                            down: None,
+                        };
+                        r.draw(&v, part).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn redrawing_a_part_gives_the_same_picture_as_redrawing_all() {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let title = "A title that is much too long to fit in here".to_string();
@@ -918,6 +937,7 @@ mod tests {
             system: Volume { level: 0.5, muted: false },
             own: None,
             use_own: false,
+            headphones: false,
             glide,
             pop: 0.0,
             show: 1.0,
@@ -984,6 +1004,7 @@ mod tests {
             system: Volume { level: 0.62, muted: false },
             own: Some(Volume { level: 0.35, muted: false }),
             use_own: false,
+            headphones: false,
             glide: 0.0,
             pop: 0.0,
             show: 1.0,
@@ -1002,7 +1023,7 @@ mod tests {
             View { media: &several, hot: Some(Hit::Player(0)), ..base },
             View { media: &several, hot: Some(Hit::Title), glide: 40.0, ..base },
             View { media: &video, position: 4000 * SECOND, hot: Some(Hit::Cover), ..base },
-            View { media: &live, hot: Some(Hit::Volume), ..base },
+            View { media: &live, hot: Some(Hit::Volume), headphones: true, ..base },
             View { media: &none, full: 0.0, show: 0.0, ..base },
             View { open: 0.0, pop: 1.0, ..base },
         ];
