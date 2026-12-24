@@ -1,5 +1,6 @@
 //! Reads and controls the app that owns Windows' media session, on its own thread.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,7 +18,9 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStrea
 use windows::Win32::System::WinRT::{
     CreateStreamOverRandomAccessStream, RO_INIT_MULTITHREADED, RoInitialize,
 };
-use windows_core::Result;
+use windows_core::{Interface, Result};
+
+use crate::apps;
 
 /// Side of the decoded cover, in pixels.
 pub const ART: u32 = 96;
@@ -31,8 +34,19 @@ pub struct Art {
     pub glow: [[f32; 3]; 2],
 }
 
+/// An app that Windows can control.
+#[derive(Clone)]
+pub struct Player {
+    /// Its id, such as "Spotify.exe".
+    pub app: String,
+    pub icon: Option<Arc<Vec<u8>>>,
+}
+
 #[derive(Clone, Default)]
 pub struct Media {
+    /// All open players, and which of them the rest is about.
+    pub players: Vec<Player>,
+    pub current: usize,
     pub active: bool,
     /// Id of the app, such as "Spotify.exe".
     pub app: String,
@@ -69,7 +83,11 @@ impl Media {
 }
 
 pub enum Cmd {
-    SessionChanged,
+    /// Windows moved on to another player.
+    CurrentChanged,
+    PlayersChanged,
+    /// Shows and controls another one of the `players`.
+    Pick(usize),
     TrackChanged,
     PlaybackChanged,
     TimelineChanged,
@@ -107,24 +125,53 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
     };
     let events = tx.clone();
     let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-        let _ = events.send(Cmd::SessionChanged);
+        let _ = events.send(Cmd::CurrentChanged);
         Ok(())
     }));
-    let _ = tx.send(Cmd::SessionChanged);
+    let events = tx.clone();
+    let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = events.send(Cmd::PlayersChanged);
+        Ok(())
+    }));
+    let _ = tx.send(Cmd::CurrentChanged);
 
     let mut media = Media::default();
     let mut current: Option<(Session, [i64; 3])> = None;
+    let mut icons: HashMap<String, Option<Arc<Vec<u8>>>> = HashMap::new();
+    // The player chosen by hand, until Windows itself moves on to another one.
+    let mut picked: Option<String> = None;
     while let Ok(cmd) = rx.recv() {
-        if let Cmd::SessionChanged = cmd {
+        if let Cmd::CurrentChanged | Cmd::PlayersChanged | Cmd::Pick(_) = cmd {
+            match cmd {
+                Cmd::CurrentChanged => picked = None,
+                Cmd::Pick(i) => picked = media.players.get(i).map(|p| p.app.clone()),
+                _ => {}
+            }
             if let Some((old, tokens)) = current.take() {
                 let _ = old.RemoveMediaPropertiesChanged(tokens[0]);
                 let _ = old.RemovePlaybackInfoChanged(tokens[1]);
                 let _ = old.RemoveTimelinePropertiesChanged(tokens[2]);
             }
             media = Media::default();
-            if let Ok(session) = manager.GetCurrentSession() {
+            let mut sessions: Vec<Session> = Vec::new();
+            for session in manager.GetSessions().into_iter().flatten() {
+                let app = id(&session);
+                if media.players.iter().all(|p| p.app != app) {
+                    let load = || apps::icon(&app).map(Arc::new);
+                    let icon = icons.entry(app.clone()).or_insert_with(load).clone();
+                    media.players.push(Player { app, icon });
+                    sessions.push(session);
+                }
+            }
+            let at = |app: &String| media.players.iter().position(|p| p.app == *app);
+            let session = match picked.as_ref().and_then(at) {
+                Some(i) => Ok(sessions[i].clone()),
+                None => manager.GetCurrentSession(),
+            };
+            if let Ok(session) = session {
                 media.active = true;
-                media.app = session.SourceAppUserModelId().unwrap_or_default().to_string_lossy();
+                media.app = id(&session);
+                media.current = at(&media.app).unwrap_or(0);
                 let tokens = subscribe(&session, &tx);
                 let _ = read_track(&session, &mut media);
                 let _ = read_playback(&session, &mut media);
@@ -147,7 +194,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
                     .map(drop),
                 Cmd::Shuffle => session.TryChangeShuffleActiveAsync(!media.shuffle).map(drop),
                 Cmd::Repeat => session.TryChangeAutoRepeatModeAsync(after(media.repeat)).map(drop),
-                Cmd::SessionChanged => Ok(()),
+                Cmd::CurrentChanged | Cmd::PlayersChanged | Cmd::Pick(_) => Ok(()),
             };
         }
         if !matches!(cmd, Cmd::Toggle | Cmd::Next | Cmd::Prev | Cmd::Seek(_) | Cmd::Shuffle | Cmd::Repeat) {
@@ -155,6 +202,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
             changed();
         }
     }
+}
+
+fn id(session: &Session) -> String {
+    session.SourceAppUserModelId().unwrap_or_default().to_string_lossy()
 }
 
 /// Off, then the whole list, then this track.
@@ -231,30 +282,33 @@ fn read_timeline(session: &Session, media: &mut Media) -> Result<()> {
     Ok(())
 }
 
-/// Centre-crops the cover to a square and scales it to `ART` pixels.
 fn decode(thumb: &IRandomAccessStreamReference) -> Result<Art> {
     let stream = thumb.OpenReadAsync()?.join()?;
-    let mut pixels = vec![0; (ART * ART * 4) as usize];
-    unsafe {
+    let pixels = unsafe {
         let stream: IStream = CreateStreamOverRandomAccessStream(&stream)?;
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let frame = wic
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?
             .GetFrame(0)?;
+        square(&wic, &frame.cast()?, ART)?
+    };
+    let (accent, glow) = colors(&pixels);
+    Ok(Art { pixels, accent, glow })
+}
+
+/// Centre-crops an image to a square and scales it to `to` pixels, as premultiplied BGRA.
+pub fn square(wic: &IWICImagingFactory, image: &IWICBitmapSource, to: u32) -> Result<Vec<u8>> {
+    let mut pixels = vec![0; (to * to * 4) as usize];
+    unsafe {
         let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h)?;
-        let side = w.min(h);
-        let square = WICRect {
-            X: ((w - side) / 2) as i32,
-            Y: ((h - side) / 2) as i32,
-            Width: side as i32,
-            Height: side as i32,
-        };
+        image.GetSize(&mut w, &mut h)?;
+        let side = w.min(h) as i32;
+        let area = WICRect { X: (w as i32 - side) / 2, Y: (h as i32 - side) / 2, Width: side, Height: side };
         let crop = wic.CreateBitmapClipper()?;
-        crop.Initialize(&frame, &square)?;
+        crop.Initialize(image, &area)?;
         let scaled = wic.CreateBitmapScaler()?;
-        scaled.Initialize(&crop, ART, ART, WICBitmapInterpolationModeFant)?;
+        scaled.Initialize(&crop, to, to, WICBitmapInterpolationModeFant)?;
         let out = wic.CreateFormatConverter()?;
         out.Initialize(
             &scaled,
@@ -264,10 +318,9 @@ fn decode(thumb: &IRandomAccessStreamReference) -> Result<Art> {
             0.0,
             WICBitmapPaletteTypeCustom,
         )?;
-        out.CopyPixels(std::ptr::null(), ART * 4, &mut pixels)?;
+        out.CopyPixels(std::ptr::null(), to * 4, &mut pixels)?;
     }
-    let (accent, glow) = colors(&pixels);
-    Ok(Art { pixels, accent, glow })
+    Ok(pixels)
 }
 
 /// For covers without colour, or no cover at all: pale ice.

@@ -1,4 +1,4 @@
-//! System volume, and the live bars computed from whatever the speakers are playing.
+//! System and app volume, and the live bars computed from whatever the speakers are playing.
 //! Subscribing to volume or device changes, or just holding a stopped stream, wakes the process for
 //! every other app's audio activity (50 times a second on one laptop). So the caller asks for the
 //! volume when it matters, and the stream exists only while something plays. Once a stream has been
@@ -7,7 +7,9 @@
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows_core::Result;
+use windows_core::{Interface, Result};
+
+use crate::apps;
 
 pub const BARS: usize = 8;
 /// Windows resamples to this for us; the bars need nothing above 8 kHz.
@@ -35,8 +37,8 @@ impl Devices {
                 capture: None,
                 broken: false,
                 bank: Bank::new(),
-                level: 0.0,
-                muted: false,
+                system: Volume::default(),
+                own: None,
             };
             audio.refresh();
             Ok(audio)
@@ -61,29 +63,58 @@ pub struct Audio {
     /// The stream failed, for example because the device's format changed. Open the device again.
     pub broken: bool,
     bank: Bank,
+    pub system: Volume,
+    /// The playing app's own volume, once `find_own` found it.
+    pub own: Option<Own>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Volume {
     pub level: f32,
     pub muted: bool,
+}
+
+/// An app's volume, as in Windows' volume mixer. Browsers can have several sessions.
+pub struct Own {
+    sessions: Vec<ISimpleAudioVolume>,
+    pub volume: Volume,
 }
 
 impl Audio {
     pub fn refresh(&mut self) {
         unsafe {
-            self.level = self.volume.GetMasterVolumeLevelScalar().unwrap_or(self.level);
-            self.muted = self.volume.GetMute().map_or(self.muted, |m| m.as_bool());
+            let v = &mut self.system;
+            v.level = self.volume.GetMasterVolumeLevelScalar().unwrap_or(v.level);
+            v.muted = self.volume.GetMute().map_or(v.muted, |m| m.as_bool());
+            if let Some(Own { sessions, volume }) = &mut self.own {
+                volume.level = sessions[0].GetMasterVolume().unwrap_or(volume.level);
+                volume.muted = sessions[0].GetMute().map_or(volume.muted, |m| m.as_bool());
+            }
         }
     }
 
-    pub fn set_level(&mut self, level: f32) {
-        self.level = level;
-        let _ = unsafe { self.volume.SetMasterVolumeLevelScalar(level, std::ptr::null()) };
-        if self.muted {
-            self.toggle_mute();
-        }
+    /// Looks for the volume of the app with this process name. It has one once it made a sound.
+    pub fn find_own(&mut self, process: &str) {
+        let sessions = unsafe { sessions_of(&self.device, process) }.unwrap_or_default();
+        self.own = (!sessions.is_empty()).then(|| Own { sessions, volume: Volume::default() });
+        self.refresh();
     }
 
-    pub fn toggle_mute(&mut self) {
-        self.muted = !self.muted;
-        let _ = unsafe { self.volume.SetMute(self.muted, std::ptr::null()) };
+    /// Sets the app's volume if `own`, and otherwise the system's.
+    pub fn set(&mut self, own: bool, to: Volume) {
+        unsafe {
+            if !own {
+                self.system = to;
+                let _ = self.volume.SetMasterVolumeLevelScalar(to.level, std::ptr::null());
+                let _ = self.volume.SetMute(to.muted, std::ptr::null());
+            } else if let Some(own) = &mut self.own {
+                own.volume = to;
+                for session in &own.sessions {
+                    let _ = session.SetMasterVolume(to.level, std::ptr::null());
+                    let _ = session.SetMute(to.muted, std::ptr::null());
+                }
+            }
+        }
     }
 
     pub fn listen(&mut self, on: bool) {
@@ -101,6 +132,21 @@ impl Audio {
             self.broken |= drain(capture, &mut self.bank).is_err();
         }
         self.bank.settle(bars);
+    }
+}
+
+unsafe fn sessions_of(device: &IMMDevice, process: &str) -> Result<Vec<ISimpleAudioVolume>> {
+    unsafe {
+        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+        let all = manager.GetSessionEnumerator()?;
+        let mut found = Vec::new();
+        for i in 0..all.GetCount()? {
+            let session: IAudioSessionControl2 = all.GetSession(i)?.cast()?;
+            if session.GetProcessId().is_ok_and(|id| apps::process(id) == process) {
+                found.push(session.cast()?);
+            }
+        }
+        Ok(found)
     }
 }
 

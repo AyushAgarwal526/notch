@@ -21,6 +21,7 @@ use windows_core::{BOOL, Interface, Ref, Result, implement, w};
 use windows_numerics::{Vector2, Vector3};
 
 use crate::audio::BARS;
+use crate::media::Media;
 use crate::render::{Form, OPEN, bars_place};
 
 const BLOBS: usize = 3;
@@ -209,10 +210,10 @@ impl Glass {
         Ok(())
     }
 
-    pub fn set_bars(&self, levels: &[f32; BARS], w: f32, open: f32) -> Result<()> {
+    pub fn set_bars(&self, m: &Media, levels: &[f32; BARS], w: f32, open: f32) -> Result<()> {
         // Neighbouring frequencies move together; shuffled, the row reads as a waveform.
         const ORDER: [usize; BARS] = [3, 1, 5, 0, 4, 2, 6, 7];
-        let (right, cy, tall, width) = bars_place(w, open);
+        let (right, cy, tall, width) = bars_place(m, w, open);
         for (i, (bar, band)) in self.bars.iter().zip(ORDER).enumerate() {
             let x = right - 3.0 - i as f32 * 5.0;
             // Bars that do not fit yet have no height.

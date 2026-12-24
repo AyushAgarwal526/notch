@@ -1,12 +1,14 @@
-//! Opens apps, and finds the window, and in a browser the tab, that is playing.
+//! Opens apps, reads their icons, and finds the window, and in a browser the tab, that is playing.
 
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{ExtractIconExW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_core::{BOOL, HSTRING, PWSTR, Result, w};
+use windows_core::{BOOL, HSTRING, Interface, PWSTR, Result, w};
 
 /// Opens an app link or web address.
 pub fn open(link: &str) {
@@ -34,8 +36,29 @@ pub fn show(app: String, title: String) {
 }
 
 /// "Spotify.exe" and "Brave.Profile1" give "spotify" and "brave".
-fn process_of(app: &str) -> String {
+pub fn process_of(app: &str) -> String {
     app.split('.').next().unwrap_or_default().to_lowercase()
+}
+
+/// Side of an app icon, in pixels.
+pub const ICON: u32 = 32;
+
+/// The icon of a running app, as premultiplied BGRA.
+pub fn icon(app: &str) -> Option<Vec<u8>> {
+    let name = process_of(app);
+    let (mut ids, mut bytes) = (vec![0u32; 4096], 0);
+    unsafe {
+        EnumProcesses(ids.as_mut_ptr(), 4 * ids.len() as u32, &mut bytes).ok()?;
+        let mut paths = ids[..bytes as usize / 4].iter().filter_map(|id| program(*id));
+        let path = paths.find(|path| name_of(path) == name)?;
+        let mut icon = HICON::default();
+        ExtractIconExW(&HSTRING::from(path), 0, Some(&mut icon), None, 1);
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pixels = wic.CreateBitmapFromHICON(icon).and_then(|b| crate::media::square(&wic, &b.cast()?, ICON));
+        let _ = DestroyIcon(icon);
+        pixels.ok()
+    }
 }
 
 /// The window playing `title`, with its tab selected. Failing that, the app's topmost window.
@@ -108,31 +131,40 @@ extern "system" fn visit(hwnd: HWND, search: LPARAM) -> BOOL {
         let mut text = [0; 512];
         let length = GetWindowTextW(hwnd, &mut text) as usize;
         let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
-        if length > 0 && !tool && IsWindowVisible(hwnd).as_bool() && process(hwnd) == search.process {
+        if length > 0 && !tool && IsWindowVisible(hwnd).as_bool() && owner(hwnd) == search.process {
             search.windows.push((hwnd, String::from_utf16_lossy(&text[..length])));
         }
         BOOL(1)
     }
 }
 
-/// Name of the program that owns a window, without ".exe".
-unsafe fn process(hwnd: HWND) -> String {
+/// Name of the program that owns a window.
+unsafe fn owner(hwnd: HWND) -> String {
+    let mut id = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut id)) };
+    process(id)
+}
+
+/// Name of a process, like "spotify".
+pub fn process(id: u32) -> String {
+    program(id).map_or(String::new(), |path| name_of(&path))
+}
+
+fn name_of(path: &str) -> String {
+    let name = path.rsplit('\\').next().unwrap_or_default().to_lowercase();
+    name.trim_end_matches(".exe").to_string()
+}
+
+/// Path of a process's program.
+fn program(id: u32) -> Option<String> {
     unsafe {
-        let mut id = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut id));
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else {
-            return String::new();
-        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
         let (mut path, mut size) = ([0; 1024], 1024);
         let found =
             QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut size);
         let _ = CloseHandle(handle);
-        if found.is_err() {
-            return String::new();
-        }
-        let path = String::from_utf16_lossy(&path[..size as usize]).to_lowercase();
-        let name = path.rsplit('\\').next().unwrap_or_default();
-        name.trim_end_matches(".exe").to_string()
+        found.ok()?;
+        Some(String::from_utf16_lossy(&path[..size as usize]))
     }
 }
 
@@ -145,6 +177,15 @@ mod tests {
         for (app, name) in [("Spotify.exe", "spotify"), ("Brave", "brave"), ("Chrome.UserData.P1", "chrome")] {
             assert_eq!(process_of(app), name);
         }
+        assert_eq!(name_of(r"C:\Program Files\mpv\MPV.exe"), "mpv");
+    }
+
+    #[test]
+    fn reads_the_icon_of_a_running_program() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let pixels = icon("explorer.exe").expect("Explorer always runs");
+        assert!(pixels.chunks_exact(4).any(|p| p[3] == 255) && pixels.chunks_exact(4).any(|p| p[3] == 0));
+        assert!(icon("no such program").is_none());
     }
 
     /// Set TAB_APP and TAB_TITLE to a browser and one of its background tabs: cargo test switches -- --ignored

@@ -13,8 +13,11 @@ moves on the graphics chip; text and icons are drawn on the CPU, only when they 
   outline swings like a drop when it opens and closes. It is solid black if Transparency effects are
   off in Windows, and moves without animation if Animation effects are off.
 - It hides behind full-screen apps and stops drawing when the display is off.
-- Right-click it for settings: pin it at the medium size, let it be dragged along the top edge, start it
-  with Windows, turn it off (an icon near the clock turns it back on), or quit.
+- Scroll on it to change the volume. The app icon next to the volume slider switches the slider to
+  that app's own volume. The volume keys show the level in the notch instead of in Windows' pop-up.
+- With several players open, their icons switch between them. Long titles glide while you point at them.
+- Right-click it, or its icon near the clock, for settings: hide it, pin it at the medium size, let it
+  be dragged along the top edge, and more. If the icon is missing, look behind the taskbar's ^ arrow.
 
 ## Install or update
 

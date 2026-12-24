@@ -12,6 +12,10 @@ pub struct Settings {
     pub pinned: bool,
     pub draggable: bool,
     pub enabled: bool,
+    /// The slider sets the playing app's own volume instead of the whole system's.
+    pub app_volume: bool,
+    /// The volume keys show the level in the notch instead of in Windows' pop-up.
+    pub volume_keys: bool,
     /// Distance from the middle of the screen, in 1/10000 of its width.
     pub place: i32,
 }
@@ -22,6 +26,8 @@ impl Settings {
             pinned: read(KEY, w!("Pinned"), 0) != 0,
             draggable: read(KEY, w!("Draggable"), 0) != 0,
             enabled: read(KEY, w!("Enabled"), 1) != 0,
+            app_volume: read(KEY, w!("AppVolume"), 0) != 0,
+            volume_keys: read(KEY, w!("VolumeKeys"), 1) != 0,
             place: (read(KEY, w!("Place"), 0) as i32).clamp(-5000, 5000),
         }
     }
@@ -30,6 +36,8 @@ impl Settings {
         write(w!("Pinned"), self.pinned as u32);
         write(w!("Draggable"), self.draggable as u32);
         write(w!("Enabled"), self.enabled as u32);
+        write(w!("AppVolume"), self.app_volume as u32);
+        write(w!("VolumeKeys"), self.volume_keys as u32);
         write(w!("Place"), self.place as u32);
     }
 }
