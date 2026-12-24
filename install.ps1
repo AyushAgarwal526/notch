@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $dir = "$env:LOCALAPPDATA\Programs\Notch"
 Push-Location $PSScriptRoot # cargo reads the toolchain and linker settings from here
 try {
+    & "$PSScriptRoot\toolchain.ps1"
     & "$env:USERPROFILE\.cargo\bin\cargo.exe" build --release
     if ($LASTEXITCODE) { throw 'The build failed.' }
 } finally { Pop-Location }

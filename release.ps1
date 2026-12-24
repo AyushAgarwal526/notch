@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
+    & "$PSScriptRoot\toolchain.ps1"
     $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+)"').Groups[1].Value
     # Rust writes source paths into the program. Keep the ones of this computer out of it.
     $paths = "'--remap-path-prefix=$env:USERPROFILE=home', '--remap-path-prefix=$PSScriptRoot=notch'"
@@ -13,6 +14,6 @@ try {
         throw 'The program still contains your user name.'
     }
     $zip = "target\Notch-$version-windows-x64.zip"
-    Compress-Archive $exe, THIRD-PARTY.txt $zip -Force
+    Compress-Archive $exe, LICENSE, THIRD-PARTY.txt $zip -Force
     "$zip  SHA-256 $((Get-FileHash $zip).Hash.ToLower())"
 } finally { Pop-Location }
