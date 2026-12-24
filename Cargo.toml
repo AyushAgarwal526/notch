@@ -1,7 +1,8 @@
 [package]
 name = "notch"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+description = "A small media notch for Windows 11"
 
 [dependencies]
 windows-core = "0.101"

@@ -1,40 +1,101 @@
 # Notch
 
-A small media notch for Windows 11, at the top centre of the main screen. It controls whatever app
-Windows is currently playing media from: play/pause, next, previous, seek, volume, mute, and live
-audio bars. Written in Rust on plain Win32, with no browser. Windows' compositor draws everything that
-moves on the graphics chip; text and icons are drawn on the CPU, only when they change.
+A small frosted-glass media notch for Windows 11. It sits at the top of the screen, shows what is
+playing and gets out of the way.
 
-- A tiny, faint tab most of the time. When a song starts, the cover and live bars show for 10 seconds.
-  Point at it for the full player, or, with nothing playing, for shortcuts and the volume.
-- Shuffle and repeat appear for apps that have them, such as Spotify. Click the cover to go to the app,
-  or in a browser to the tab that is playing. VLC 3 does not report to Windows, so it does not show.
-- The background is frosted glass. While music plays, the cover's colours drift through it, and the
-  outline swings like a drop when it opens and closes. It is solid black if Transparency effects are
-  off in Windows, and moves without animation if Animation effects are off.
-- It hides behind full-screen apps and stops drawing when the display is off.
-- Scroll on it to change the volume. The app icon next to the volume slider switches the slider to
-  that app's own volume. The volume keys show the level in the notch instead of in Windows' pop-up.
-- The speaker or headphones icon lists the sound outputs, to switch between them.
-- On battery the bars and the colour stand still, which saves nearly all of the work.
-- With several players open, their icons switch between them. Long titles glide while you point at them.
-- Right-click it, or its icon near the clock, for a small panel of settings. The arrow keys, Enter and
-  Escape work there too, and with a screen reader it is a standard Windows menu. You can hide the notch, pin it at the medium size, let it
-  be dragged along the top edge, and more. If the icon is missing, look behind the taskbar's ^ arrow.
+![The open notch: cover, title, live audio bars, seek line, controls and volume](docs/player.png)
 
-## Install or update
+**[Download the latest release](../../releases/latest)** (under 1 MB, nothing to install)
+
+## What it does
+
+- **Controls whatever is playing:** Spotify, YouTube and other sites in your browser, mpv, and any
+  other app that uses Windows' media controls. Play, pause, skip, seek, shuffle and repeat.
+- **Stays out of the way.** When a song starts, the cover and live audio bars show for 10 seconds.
+  Then it shrinks to a faint tab. Point at it to open the player.
+- **Goes to the right place.** Click the cover to jump to the app, or in browsers like Brave to
+  the exact tab that is playing.
+- **Handles the volume.** Scroll on it, use the slider, or set the volume of just the playing app.
+  The volume keys show the level in the notch.
+- **Switches** between several open players, and between speakers and headphones.
+- **Takes its colours from the cover.** They drift through the glass while music plays.
+
+| While a song starts | Settings, on right-click |
+| --- | --- |
+| ![The small notch with cover and bars](docs/small.png) | ![The settings panel](docs/menu.png) |
+
+## Install
+
+1. Download the zip from the [latest release](../../releases/latest) and unpack it to a folder where
+   it can stay.
+2. Start `notch.exe`.
+3. Right-click the notch and turn on **Start with Windows** if you like.
+
+The program is not signed, so Windows may warn you the first time. Choose **More info**, then **Run
+anyway**, or build it yourself as described below.
+
+It needs Windows 11. Its icon near the clock may be hidden behind the taskbar's **^** arrow.
+
+**To remove it,** turn off **Start with Windows**, choose **Quit**, and delete the folder. Its settings
+are in the registry under `HKEY_CURRENT_USER\Software\Notch`.
+
+## Easy on your computer
+
+It was built to run all day without being noticed. Measured on a laptop with a Ryzen 7 5800HS:
+
+| | Processor, one core | Memory (private) |
+| --- | --- | --- |
+| Resting | 0.02% | 6 MB, up to about 17 MB after use |
+| Small notch, playing | about 1% | about 10 MB |
+| Open, playing | about 2% | about 14 MB |
+| Small notch, playing, on battery | less than 0.1% | about 10 MB |
+
+Windows' own compositor draws the glass, the colours and the bars on the graphics chip. It adds
+roughly 6% of one core while they move. Everything stops while the notch is a tab, behind a
+full-screen app, or the display is off.
+
+## Privacy
+
+Notch makes no network connections and collects nothing. To draw the bars it listens to the sound your
+computer plays, never to the microphone. That sound is turned into eight bar heights and not kept.
+
+## Good to know
+
+- VLC 3 does not report to Windows, so Notch cannot see it.
+- To move the notch, turn on **Draggable** and drag it along the top edge. It snaps to the middle.
+- While **Volume keys in notch** is on, Windows' own volume pop-up does not appear.
+- Windows has no official way for apps to change the sound output. Notch uses the same unofficial one
+  as other volume tools, so a Windows update could break that part.
+- The notch itself cannot be used with the keyboard or a screen reader. The settings can.
+
+## Build it yourself
+
+Install [rustup](https://rustup.rs), then run:
 
     powershell -ExecutionPolicy Bypass -File install.ps1
 
-This needs [rustup](https://rustup.rs); the right toolchain is chosen by `rust-toolchain.toml`.
+This builds Notch, installs it to `%LOCALAPPDATA%\Programs\Notch` and starts it. Run it again to
+update. Neither Visual Studio nor MinGW is needed; `rust-toolchain.toml` picks the right toolchain.
 
-## Uninstall
+    cargo test                           # the tests
+    cargo test preview -- --ignored      # draws the main states to target/preview.bmp
+    cargo test make_icon -- --ignored    # makes the icon again after a change in src/icon.rs
+    powershell -File release.ps1         # builds the zip for a release
 
-Right-click the notch, untick "Start with Windows", choose "Quit", then delete
-`%LOCALAPPDATA%\Programs\Notch` and the registry key `HKEY_CURRENT_USER\Software\Notch`.
+It is written in Rust on plain Windows APIs, without a browser or a UI framework:
 
-## Develop
+| File | What it does |
+| --- | --- |
+| `src/main.rs` | the window, input, animation and the one loop that drives everything |
+| `src/media.rs` | reads and controls the playing app |
+| `src/audio.rs` | volume, sound outputs and the live bars |
+| `src/glass.rs` | everything that moves, on the graphics chip |
+| `src/render.rs` | layout, text and icons |
+| `src/panel.rs` | the settings panel |
+| `src/apps.rs` | finds the window and browser tab that is playing |
 
-    cargo test
-    cargo test preview -- --ignored    # draws every state to target/preview.bmp
-    cargo test make_icon -- --ignored  # makes the icon again after a change in src/icon.rs
+## Notes
+
+Notch is not affiliated with Spotify, YouTube or Microsoft; their names and logos belong to them. The
+song and cover in the pictures are made up. Licences of the code it contains are in
+[THIRD-PARTY.txt](THIRD-PARTY.txt).

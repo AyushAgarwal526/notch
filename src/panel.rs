@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_core::{Result, w};
+use windows_core::{BOOL, Result, w};
 
 use crate::render::{Renderer, WHITE};
 
@@ -80,9 +80,19 @@ pub fn row_at(rows: &[Row], y: f32) -> Option<usize> {
 }
 
 impl Panel {
-    /// `events` handles the messages of its window.
-    pub fn open(rows: Vec<Row>, scale: f32, accent: [f32; 3], place: Place, events: WNDPROC) -> Result<Self> {
-        let (renderer, size) = canvas(&rows, scale)?;
+    /// `events` handles the messages of its window. There is room for `more` rows too, because it
+    /// keeps its size: a window that changes it shows a frame without its text.
+    pub fn open(
+        rows: Vec<Row>,
+        more: usize,
+        scale: f32,
+        accent: [f32; 3],
+        place: Place,
+        events: WNDPROC,
+    ) -> Result<Self> {
+        let height = tops(&rows)[rows.len()].max(PAD + ROW * more as f32) + PAD;
+        let renderer = Renderer::sized(scale, (WIDTH * scale) as u32, (height * scale).ceil() as u32)?;
+        let size = renderer.size;
         let hwnd = unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None)?.into();
             let class = w!("NotchMenu");
@@ -109,28 +119,35 @@ impl Panel {
             hwnd
         };
         let panel = Self { hwnd, rows, hot: None, renderer, accent, place };
+        // Shown at once, the bare glass would flash up before the text is on it. So it stays out of
+        // sight until both are ready.
+        panel.cloak(true);
         panel.arrange(size)?;
-        panel.draw()?;
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd); // to hear the keyboard, and of clicks elsewhere
             // Only now: a window without the focus gets plain grey, and would keep it.
             let glass = DWMSBT_TRANSIENTWINDOW.0;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &glass as *const i32 as _, 4);
+            panel.draw()?;
+            let _ = DwmFlush();
         }
+        panel.cloak(false);
         Ok(panel)
     }
 
-    /// Replaces what it shows.
-    pub fn show(&mut self, rows: Vec<Row>) -> Result<()> {
+    fn cloak(&self, on: bool) {
+        let on = BOOL::from(on);
+        let _ = unsafe { DwmSetWindowAttribute(self.hwnd, DWMWA_CLOAK, &on as *const BOOL as _, 4) };
+    }
+
+    /// Shows other rows, or the same with other values.
+    pub fn update(&mut self, rows: Vec<Row>) {
         if rows.len() != self.rows.len() {
-            let (renderer, size) = canvas(&rows, self.renderer.scale)?;
-            self.renderer = renderer;
             self.hot = None;
-            self.arrange(size)?;
         }
         self.rows = rows;
-        self.draw()
+        let _ = self.draw();
     }
 
     pub fn set_hot(&mut self, hot: Option<usize>) {
@@ -151,13 +168,18 @@ impl Panel {
         self.renderer.scale
     }
 
+    /// Answers Windows' request to paint.
     pub fn paint(&self) {
-        let mut ps = PAINTSTRUCT::default();
+        let _ = unsafe { ValidateRect(Some(self.hwnd), None) };
+        self.present();
+    }
+
+    fn present(&self) {
+        let SIZE { cx, cy } = self.renderer.size;
         unsafe {
-            let dc = BeginPaint(self.hwnd, &mut ps);
-            let SIZE { cx, cy } = self.renderer.size;
+            let dc = GetDC(Some(self.hwnd));
             let _ = BitBlt(dc, 0, 0, cx, cy, Some(self.renderer.dc), 0, 0, SRCCOPY);
-            let _ = EndPaint(self.hwnd, &ps);
+            ReleaseDC(Some(self.hwnd), dc);
         }
     }
 
@@ -172,22 +194,15 @@ impl Panel {
             let RECT { left, top, right, bottom } = info.rcWork;
             let x = (at.x - cx / 2).min(right - cx).max(left);
             let y = y.min(bottom - cy).max(top);
-            SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, cx, cy, SWP_NOACTIVATE)
+            SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, cx, cy, SWP_NOACTIVATE | SWP_NOCOPYBITS)
         }
     }
 
     fn draw(&self) -> Result<()> {
         self.renderer.fill(|r| draw_rows(r, &self.rows, self.hot, self.accent))?;
-        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        self.present();
         Ok(())
     }
-}
-
-fn canvas(rows: &[Row], scale: f32) -> Result<(Renderer, SIZE)> {
-    let height = tops(rows)[rows.len()] + PAD;
-    let renderer = Renderer::sized(scale, (WIDTH * scale) as u32, (height * scale).ceil() as u32)?;
-    let size = renderer.size;
-    Ok((renderer, size))
 }
 
 fn draw_rows(r: &Renderer, rows: &[Row], hot: Option<usize>, accent: [f32; 3]) {

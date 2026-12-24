@@ -1235,8 +1235,10 @@ impl App {
             Place::Below(self.below())
         };
         let rows = self.rows(page);
+        // The settings lead to the outputs, with a row to go back.
+        let more = if page == Page::Settings { self.outputs.len() + 1 } else { 0 };
         let accent = self.media.art.as_ref().map_or(media::PLAIN.0, |a| a.accent);
-        if let Ok(panel) = Panel::open(rows, scale, accent, place, Some(panel_events)) {
+        if let Ok(panel) = Panel::open(rows, more, scale, accent, place, Some(panel_events)) {
             (self.panel, self.page, self.menu_open) = (Some(panel), page, true);
         }
     }
@@ -1252,7 +1254,7 @@ impl App {
         let rows = self.rows(page);
         self.page = page;
         if let Some(panel) = &mut self.panel {
-            let _ = panel.show(rows);
+            panel.update(rows);
         }
     }
 
