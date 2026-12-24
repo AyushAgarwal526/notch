@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use windows::Win32::Foundation::{E_FAIL, ERROR_TIMEOUT};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
 use windows::Media::Control::{
@@ -18,7 +19,8 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStrea
 use windows::Win32::System::WinRT::{
     CreateStreamOverRandomAccessStream, RO_INIT_MULTITHREADED, RoInitialize,
 };
-use windows_core::{Interface, Result};
+use windows_core::{Interface, Result, RuntimeType};
+use windows_future::IAsyncOperation;
 
 use crate::apps;
 
@@ -26,6 +28,15 @@ use crate::apps;
 pub const ART: u32 = 96;
 /// WinRT times count 100 ns ticks.
 pub const SECOND: i64 = 10_000_000;
+/// Titles come from web pages too, and one with a million letters would take seconds to draw.
+const MAX_TEXT: usize = 300;
+/// Covers larger than this, in pixels per side and in bytes, are not worth the memory.
+const MAX_COVER: u32 = 8192;
+const MAX_COVER_BYTES: u64 = 32 << 20;
+/// Streams without an end report absurd lengths.
+const MAX_LENGTH: i64 = 100 * 3600 * SECOND;
+/// How long to wait for the playing app, which may have stopped responding.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 pub struct Art {
     pub pixels: Vec<u8>,
@@ -120,7 +131,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     // Right after logon the media service may not be up yet.
     let manager = loop {
-        match Manager::RequestAsync().and_then(|op| op.join()) {
+        match Manager::RequestAsync().and_then(wait) {
             Ok(manager) => break manager,
             Err(_) => std::thread::sleep(Duration::from_secs(3)),
         }
@@ -141,7 +152,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
     let mut current: Option<(Session, [i64; 2])> = None;
     let mut watching = false;
     let mut timeline = 0;
-    let mut icons: HashMap<String, Option<Arc<Vec<u8>>>> = HashMap::new();
+    let mut icons: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
     // The player chosen by hand, until Windows itself moves on to another one.
     let mut picked: Option<String> = None;
     while let Ok(cmd) = rx.recv() {
@@ -161,8 +172,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
             for session in manager.GetSessions().into_iter().flatten() {
                 let app = id(&session);
                 if media.players.iter().all(|p| p.app != app) {
-                    let load = || apps::icon(&app).map(Arc::new);
-                    let icon = icons.entry(app.clone()).or_insert_with(load).clone();
+                    let icon = icons.get(&app).cloned().or_else(|| apps::icon(&app).map(Arc::new));
+                    if let Some(icon) = &icon {
+                        icons.insert(app.clone(), icon.clone());
+                    }
                     media.players.push(Player { app, icon });
                     sessions.push(session);
                 }
@@ -204,7 +217,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
                 Cmd::Next => session.TrySkipNextAsync().map(drop),
                 Cmd::Prev => session.TrySkipPreviousAsync().map(drop),
                 Cmd::Seek(at) => session
-                    .TryChangePlaybackPositionAsync(media.start + at)
+                    .TryChangePlaybackPositionAsync(media.start.saturating_add(at))
                     .map(drop),
                 Cmd::Shuffle => session.TryChangeShuffleActiveAsync(!media.shuffle).map(drop),
                 Cmd::Repeat => session.TryChangeAutoRepeatModeAsync(after(media.repeat)).map(drop),
@@ -216,6 +229,23 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
             changed();
         }
     }
+}
+
+/// Waits for an answer, but not forever: this thread also carries the clicks.
+fn wait<T: RuntimeType + 'static>(operation: IAsyncOperation<T>) -> Result<T> {
+    let (tx, rx) = channel();
+    operation.when(move |_| {
+        let _ = tx.send(());
+    })?;
+    match rx.recv_timeout(PATIENCE) {
+        Ok(()) => operation.GetResults(),
+        Err(_) => Err(ERROR_TIMEOUT.to_hresult().into()),
+    }
+}
+
+/// One line of reasonable length.
+fn tidy(text: &str) -> String {
+    text.chars().take(MAX_TEXT).map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 fn id(session: &Session) -> String {
@@ -263,9 +293,9 @@ fn watch(session: &Session, tx: &Sender<Cmd>, token: &mut i64, on: bool) {
 }
 
 fn read_track(session: &Session, media: &mut Media) -> Result<()> {
-    let track = session.TryGetMediaPropertiesAsync()?.join()?;
-    media.title = track.Title()?.to_string_lossy();
-    media.artist = track.Artist()?.to_string_lossy();
+    let track = wait(session.TryGetMediaPropertiesAsync()?)?;
+    media.title = tidy(&track.Title()?.to_string_lossy());
+    media.artist = tidy(&track.Artist()?.to_string_lossy());
     media.art = track
         .Thumbnail()
         .and_then(|thumb| decode(&thumb))
@@ -300,8 +330,9 @@ fn read_playback(session: &Session, media: &mut Media) -> Result<()> {
 fn read_timeline(session: &Session, media: &mut Media) -> Result<()> {
     let line = session.GetTimelineProperties()?;
     media.start = line.StartTime()?.duration;
-    media.length = line.EndTime()?.duration - media.start;
-    media.position = line.Position()?.duration - media.start;
+    let length = line.EndTime()?.duration.saturating_sub(media.start);
+    media.length = if length > MAX_LENGTH { 0 } else { length };
+    media.position = line.Position()?.duration.saturating_sub(media.start);
     let (stamp, now) = (line.LastUpdatedTime()?.universal_time, now());
     // Some apps never fill the timestamp in.
     media.stamp = if stamp > now - 86_400 * SECOND { stamp } else { now };
@@ -309,7 +340,10 @@ fn read_timeline(session: &Session, media: &mut Media) -> Result<()> {
 }
 
 fn decode(thumb: &IRandomAccessStreamReference) -> Result<Art> {
-    let stream = thumb.OpenReadAsync()?.join()?;
+    let stream = wait(thumb.OpenReadAsync()?)?;
+    if stream.Size()? > MAX_COVER_BYTES {
+        return Err(E_FAIL.into());
+    }
     let pixels = unsafe {
         let stream: IStream = CreateStreamOverRandomAccessStream(&stream)?;
         let wic: IWICImagingFactory =
@@ -329,6 +363,9 @@ pub fn square(wic: &IWICImagingFactory, image: &IWICBitmapSource, to: u32) -> Re
     unsafe {
         let (mut w, mut h) = (0, 0);
         image.GetSize(&mut w, &mut h)?;
+        if w > MAX_COVER || h > MAX_COVER {
+            return Err(E_FAIL.into());
+        }
         let side = w.min(h) as i32;
         let area = WICRect { X: (w as i32 - side) / 2, Y: (h as i32 - side) / 2, Width: side, Height: side };
         let crop = wic.CreateBitmapClipper()?;
@@ -417,6 +454,12 @@ mod tests {
         assert_eq!(m.position_at(5 * SECOND), 10 * SECOND);
         m.length = 0;
         assert_eq!(m.position_at(5 * SECOND), 0);
+    }
+
+    #[test]
+    fn texts_from_the_web_are_kept_short_and_on_one_line() {
+        assert_eq!(tidy("One\r\nTwo"), "One  Two");
+        assert_eq!(tidy(&"é".repeat(1_000_000)).chars().count(), MAX_TEXT);
     }
 
     #[test]

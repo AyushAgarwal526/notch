@@ -1,5 +1,7 @@
 //! Opens apps, reads their icons, and finds the window, and in a browser the tab, that is playing.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
@@ -10,13 +12,30 @@ use windows::Win32::UI::Shell::{ExtractIconExW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{BOOL, HSTRING, Interface, PWSTR, Result, w};
 
-/// Opens an app link or web address.
-pub fn open(link: &str) {
-    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(link), None, None, SW_SHOWNORMAL) };
+/// Opens an app link or web address. Starting an app can take a while, so not on the caller's time.
+pub fn open(link: &'static str) {
+    std::thread::spawn(move || launch(link));
+}
+
+fn launch(link: &str) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // the shell asks for this kind
+        ShellExecuteW(None, w!("open"), &HSTRING::from(link), None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Whether this is the id of an installed Store app, and nothing that the shell could take for
+/// another place. The id comes from the playing app, which should not get to choose what we open.
+fn is_store_app(app: &str) -> bool {
+    app.contains('!') && app.chars().all(|c| c.is_ascii_alphanumeric() || "._-!".contains(c))
 }
 
 /// Brings what plays `title` to the front. `app` is the id the app gave Windows.
 pub fn show(app: String, title: String) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::Relaxed) {
+        return; // still at the last click
+    }
     // Looking through a browser's tabs has to wait for the browser, and the notch should not.
     std::thread::spawn(move || {
         let process = process_of(&app);
@@ -28,10 +47,11 @@ pub fn show(app: String, title: String) {
                 let _ = SetForegroundWindow(hwnd);
             }
         } else if process == "spotify" {
-            open("spotify:"); // closed to the tray
-        } else {
-            open(&format!("shell:AppsFolder\\{app}"));
+            launch("spotify:"); // closed to the tray
+        } else if is_store_app(&app) {
+            launch(&format!("shell:AppsFolder\\{app}"));
         }
+        BUSY.store(false, Ordering::Relaxed);
     });
 }
 
@@ -86,7 +106,7 @@ fn find(process: &str, title: &str) -> Option<HWND> {
 unsafe fn select_tab(hwnd: HWND, title: &str) -> Result<bool> {
     unsafe {
         let ui: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        let Some(tab) = find_tab(&ui.ControlViewWalker()?, &ui.ElementFromHandle(hwnd)?, title) else {
+        let Some(tab) = find_tab(&ui.ControlViewWalker()?, &ui.ElementFromHandle(hwnd)?, title, 0) else {
             return Ok(false);
         };
         tab.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)?.Select()?;
@@ -98,7 +118,11 @@ unsafe fn find_tab(
     walker: &IUIAutomationTreeWalker,
     parent: &IUIAutomationElement,
     title: &str,
+    depth: u32,
 ) -> Option<IUIAutomationElement> {
+    if depth > 24 {
+        return None; // tabs are about 7 levels down
+    }
     unsafe {
         let mut next = walker.GetFirstChildElement(parent).ok();
         while let Some(element) = next {
@@ -109,7 +133,7 @@ unsafe fn find_tab(
                 }
             } else if kind != UIA_DocumentControlTypeId {
                 // Web pages are skipped: they are huge, and reading one slows the browser down.
-                let found = find_tab(walker, &element, title);
+                let found = find_tab(walker, &element, title, depth + 1);
                 if found.is_some() {
                     return found;
                 }
@@ -184,6 +208,14 @@ mod tests {
             assert_eq!(process_of(app), name);
         }
         assert_eq!(name_of(r"C:\Program Files\mpv\MPV.exe"), "mpv");
+    }
+
+    #[test]
+    fn only_real_store_apps_are_launched() {
+        assert!(is_store_app("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
+        for bad in ["Brave", "x!..\\..\\evil.exe", "a!b/c", "a!b c", "http://x!y", ""] {
+            assert!(!is_store_app(bad), "{bad}");
+        }
     }
 
     #[test]

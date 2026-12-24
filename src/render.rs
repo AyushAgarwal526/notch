@@ -138,7 +138,7 @@ pub fn hit(m: &Media, x: f32, y: f32) -> Option<Hit> {
         let (left, right, cy) = line(slider, m);
         x >= left - 4.0 && x <= right + 4.0 && (y - cy).abs() <= 7.0
     };
-    let inside = |from: f32| from <= PAD + COVER && from >= PAD;
+    let inside = |from: f32| (PAD..=PAD + COVER).contains(&from);
     if m.active && on(Hit::Seek) {
         Some(Hit::Seek)
     } else if on(Hit::Volume) {
@@ -425,7 +425,7 @@ impl Renderer {
             return Ok((size, area)); // the notch is too small to show this part
         }
 
-        self.load_cover(v.media.art.as_ref())?;
+        let _ = self.load_cover(v.media.art.as_ref()); // without it there is still the rest
         let accent = v.media.art.as_ref().map_or(PLAIN.0, |a| a.accent);
         unsafe {
             let t = &self.target;

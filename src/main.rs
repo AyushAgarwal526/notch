@@ -20,7 +20,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
 use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE};
 use windows::Win32::UI::HiDpi::*;
@@ -57,6 +60,7 @@ const REST: usize = 3;
 const MENU: usize = 4;
 const POP: usize = 5;
 const KEYS: usize = 6;
+const BEHIND: usize = 7;
 
 /// How long the medium notch stays after a song starts or the pointer leaves, in milliseconds.
 const SHOW_FOR: u32 = 10_000;
@@ -204,7 +208,8 @@ fn main() -> Result<()> {
             // Starting it again is a way to turn a disabled notch back on.
             return PostMessageW(Some(running), TURN_ON, WPARAM(0), LPARAM(0));
         }
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        // Fails if the compatibility settings already chose, which is no reason to stop.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -276,10 +281,9 @@ fn main() -> Result<()> {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             display_on: true,
             on_battery: false,
-            // Windows only reports changes, so ask once whether we start behind one.
-            fullscreen: SHQueryUserNotificationState()
-                .is_ok_and(|s| [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&s)),
+            fullscreen: false,
         };
+        app.check_fullscreen();
         app.update_glass();
         app.color_glass();
         app.show_windows();
@@ -346,6 +350,11 @@ fn main_screen() -> (RECT, f32) {
     }
 }
 
+fn behind_fullscreen() -> bool {
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|s| [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&s))
+}
+
 /// Windows tells app bars when a full-screen app opens. We register as one but reserve no space.
 fn watch_fullscreen(hwnd: HWND, message: u32) {
     let mut data = APPBARDATA {
@@ -363,7 +372,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         match msg {
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => post(SCREEN_CHANGED, 0),
             APPBAR if wp.0 as u32 == ABN_FULLSCREENAPP => post(FULLSCREEN, lp.0 as usize),
-            WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE && lp.0 != 0 => {
                 let setting = &*(lp.0 as *const POWERBROADCAST_SETTING);
                 let power = setting.PowerSetting == GUID_ACDC_POWER_SOURCE;
                 post(if power { POWER_SOURCE } else { DISPLAY_POWER }, setting.Data[0] as usize);
@@ -424,7 +433,14 @@ impl App {
         let (x, y) = ((px - self.width as f32 / 2.0) / scale + body / 2.0, py / scale);
         let hot = self.hot;
         match msg {
-            WM_MOUSEMOVE => self.mouse_move(x, y),
+            WM_MOUSEMOVE => {
+                if wp.0 as u32 & MK_LBUTTON.0 as u32 == 0 {
+                    self.let_go(); // the button came up where we could not see it
+                }
+                self.mouse_move(x, y);
+            }
+            // Another window took the mouse in the middle of a drag.
+            WM_CAPTURECHANGED => self.let_go(),
             MOUSE_LEAVE => self.mouse_left(),
             WM_LBUTTONDOWN => self.press(x, y),
             WM_LBUTTONUP => self.release(x, y),
@@ -445,6 +461,8 @@ impl App {
             _ if msg == self.taskbar_created => {
                 watch_fullscreen(self.hwnd, ABM_NEW);
                 self.add_tray_icon();
+                self.check_fullscreen();
+                self.show_windows();
             }
             MEDIA_CHANGED => {
                 if let Some(new) = MEDIA.lock().unwrap().take() {
@@ -470,6 +488,7 @@ impl App {
             }
             POWER_SOURCE => self.on_battery = wp.0 != 0,
             FULLSCREEN => {
+                self.stop_timer(BEHIND);
                 self.fullscreen = wp.0 != 0;
                 self.show_windows();
             }
@@ -489,8 +508,32 @@ impl App {
         }
         let new = &self.media;
         let new_song = (&new.title, &new.artist) != (&old.title, &old.artist);
-        if new.playing != old.playing || (new.playing && new_song) {
+        let moved = new.playing != old.playing || (new.playing && new_song);
+        if new_song {
+            // What was held or measured belonged to the old one.
+            self.gliding = None;
+            if self.down == Some(Hit::Seek) {
+                self.down = None;
+            }
+        }
+        if moved {
             self.linger();
+        }
+    }
+
+    /// Ends a press or drag without doing anything.
+    fn let_go(&mut self) {
+        if self.down.take().is_some() | self.grab.take().is_some() && !self.inside {
+            self.start_timer(CLOSE, 250);
+        }
+    }
+
+    /// Windows only reports when full-screen apps come and go. When we could have missed that, ask,
+    /// and while one is in front ask again now and then until Windows reports by itself.
+    fn check_fullscreen(&mut self) {
+        self.fullscreen = behind_fullscreen();
+        if self.fullscreen {
+            self.start_timer(BEHIND, 3000);
         }
     }
 
@@ -520,7 +563,8 @@ impl App {
     }
 
     fn volume_key(&mut self, key: VIRTUAL_KEY) {
-        if self.audio.is_none() {
+        // Headphones may have been plugged in since the last time, but holding a key is one press.
+        if self.audio.is_none() || self.checked.elapsed() > Duration::from_secs(1) {
             self.update_audio();
         }
         let Some(audio) = &mut self.audio else { return };
@@ -610,8 +654,18 @@ impl App {
         }
     }
 
-    fn show_windows(&self) {
+    fn show_windows(&mut self) {
         let shown = self.settings.enabled && !self.fullscreen;
+        if !shown {
+            // A hidden window hears nothing of the pointer leaving, and would wait for it forever.
+            self.let_go();
+            (self.inside, self.hot, self.gliding) = (false, None, None);
+            self.stop_timer(OPEN);
+            if self.open.to == 1.0 {
+                self.open = Spring::at(0.0);
+                self.send(Cmd::Watch(false));
+            }
+        }
         let show = if shown { SW_SHOWNOACTIVATE } else { SW_HIDE };
         for hwnd in [self.glass.hwnd, self.hwnd] {
             let _ = unsafe { ShowWindow(hwnd, show) };
@@ -700,6 +754,10 @@ impl App {
             POP => self.pop.to = 0.0,
             KEYS => {
                 self.take_keys();
+            }
+            BEHIND => {
+                self.check_fullscreen();
+                self.show_windows();
             }
             _ => {}
         }
@@ -1088,7 +1146,8 @@ fn tray_icon(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, icon: HICON) {
 /// apps rely on it, and without it the menu is simply light.
 fn dark_menus() {
     unsafe {
-        let Ok(theme) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let theme = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let Ok(theme) = theme else { return };
         if let Some(set_app_mode) = GetProcAddress(theme, PCSTR(135 as _)) {
             let set_app_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(set_app_mode);
             set_app_mode(1); // allow dark
@@ -1104,6 +1163,7 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> T {
 /// Shows a menu that drops down from the notch, or pops up at the icon near the clock. Returns the
 /// chosen item, or 0.
 fn popup(hwnd: HWND, menu: HMENU, tray: bool) -> usize {
+    let before = unsafe { GetForegroundWindow() };
     let at = with_app(|app| {
         app.menu_open = true;
         if tray {
@@ -1122,6 +1182,9 @@ fn popup(hwnd: HWND, menu: HMENU, tray: bool) -> usize {
         let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | place, at.x, at.y, None, hwnd, None).0;
         let _ = KillTimer(Some(hwnd), MENU);
         let _ = DestroyMenu(menu);
+        if GetForegroundWindow() == hwnd {
+            let _ = SetForegroundWindow(before); // typing goes on where it was
+        }
         chosen as usize
     };
     with_app(|app| {
@@ -1163,19 +1226,27 @@ fn choose_output(outputs: &[Output], chosen: usize) {
 }
 
 fn outputs_menu(hwnd: HWND) {
+    if with_app(|app| app.menu_open) {
+        return;
+    }
     if let Ok((menu, outputs)) = list_outputs() {
         choose_output(&outputs, popup(hwnd, menu, false));
     }
 }
 
 fn menu(hwnd: HWND, tray: bool) {
+    // A click on the icon near the clock can arrive while a menu is open.
+    if with_app(|app| app.menu_open) {
+        return;
+    }
     let (Ok(menu), Ok((sound, outputs))) = (unsafe { CreatePopupMenu() }, list_outputs()) else { return };
     let auto = settings::starts_with_windows();
     with_app(|app| {
         let s = &app.settings;
         add_item(menu, 1, s.enabled, "Show notch");
         unsafe {
-            let _ = AppendMenuW(menu, MF_POPUP, sound.0 as usize, w!("Sound output"));
+            let empty = if outputs.is_empty() { MF_GRAYED } else { MF_POPUP };
+            let _ = AppendMenuW(menu, MF_POPUP | empty, sound.0 as usize, w!("Sound output"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         }
         add_item(menu, 2, s.pinned, "Pin at medium size");
@@ -1216,6 +1287,29 @@ fn menu(hwnd: HWND, tray: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opens, closes and interrupts at random, as a nervous pointer would.
+    #[test]
+    fn no_sequence_of_moves_breaks_the_shape() {
+        let mut seed = 7u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        let mut springs = [Spring::at(0.0), Spring::at(0.0), Spring::at(0.0)];
+        let mut sag = Droplet::default();
+        for _ in 0..400_000 {
+            for s in &mut springs {
+                if random(12) == 0 {
+                    s.to = random(2) as f32;
+                }
+                s.step((1 + random(16)) as f32 / 1000.0);
+            }
+            sag.step(springs[1].v.abs() * PULL, 1.0 / 60.0);
+            let form = render::form(springs[0].x, springs[1].x, springs[2].x, sag.x);
+            assert!(form.w > 0.0 && form.h > 0.0, "{} x {}", form.w, form.h);
+        }
+    }
 
     #[test]
     fn volume_keys_move_in_even_steps() {
