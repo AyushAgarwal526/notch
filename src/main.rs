@@ -30,7 +30,7 @@ use windows_core::{PCSTR, PCWSTR, Result, w};
 use audio::{Audio, BARS, Devices, Volume};
 use glass::Glass;
 use media::{Cmd, MEDIA, Media};
-use render::{Hit, Renderer, View, mix};
+use render::{Hit, Part, Renderer, View, mix};
 use settings::Settings;
 
 const CLASS: PCWSTR = w!("NotchMediaPlayer");
@@ -151,6 +151,8 @@ struct App {
     pop: Spring,
     /// The notch grew only to show the volume.
     popped: bool,
+    /// What the glass was last shaped for; reshaping it costs more than all the rest.
+    shaped: Option<[f32; 5]>,
     sag: Droplet,
     /// Seconds the glass has flowed, and how fast it flows now, 0 to 1.
     flowed: f32,
@@ -159,7 +161,8 @@ struct App {
     sampled: Instant,
     drawn: Instant,
     checked: Instant,
-    /// More than the bars changed since the last frame.
+    progressed: Instant,
+    /// Something other than the bars, the clock or a gliding title changed since the last frame.
     dirty: bool,
     inside: bool,
     hot: Option<Hit>,
@@ -240,12 +243,14 @@ fn main() -> Result<()> {
             full: Spring::at(0.0),
             pop: Spring::at(0.0),
             popped: false,
+            shaped: None,
             sag: Droplet::default(),
             flowed: 0.0,
             flow: 0.0,
             stepped: Instant::now(),
             sampled: Instant::now(),
             drawn: Instant::now(),
+            progressed: Instant::now(),
             checked: Instant::now(),
             dirty: true,
             inside: false,
@@ -498,11 +503,10 @@ impl App {
         let Some(audio) = &mut self.audio else { return };
         audio.refresh();
         let Volume { level, muted } = audio.system;
-        let step = |by: f32| (((level / VOLUME_STEP).round() + by) * VOLUME_STEP).clamp(0.0, 1.0);
         let to = match key {
             VK_VOLUME_MUTE => Volume { level, muted: !muted },
-            VK_VOLUME_UP => Volume { level: step(1.0), muted: false },
-            _ => Volume { level: step(-1.0), muted },
+            VK_VOLUME_UP => Volume { level: next_step(level, true), muted: false },
+            _ => Volume { level: next_step(level, false), muted },
         };
         audio.set(false, to);
         self.pop_up();
@@ -570,11 +574,20 @@ impl App {
         for hwnd in [self.glass.hwnd, self.hwnd] {
             let _ = unsafe { ShowWindow(hwnd, show) };
         }
+        self.raise();
+    }
+
+    /// Puts the notch above other windows that are always on top, with the glass right below it.
+    fn raise(&self) {
+        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, keep) };
+        self.place_glass();
     }
 
     /// Follows the screen, its scale and Windows' transparency setting.
     fn update_glass(&mut self) {
         let _ = self.glass.set_solid(!settings::transparency_on());
+        self.shaped = None;
         self.place_glass();
     }
 
@@ -635,6 +648,7 @@ impl App {
             CLOSE if self.menu_open => {}
             CLOSE => {
                 self.open.to = 0.0;
+                self.send(Cmd::Watch(false));
                 self.linger();
             }
             // The volume is showing: shrink after that.
@@ -649,6 +663,8 @@ impl App {
     fn start_opening(&mut self) {
         if self.open.to == 0.0 {
             self.open.to = 1.0;
+            self.raise();
+            self.send(Cmd::Watch(true));
             self.pop.to = 0.0;
             self.popped = false;
             self.update_audio();
@@ -806,11 +822,15 @@ impl App {
         if (live || open) && now - self.checked >= DEVICE_CHECK {
             self.update_audio();
         }
-        if open && now - self.drawn >= PROGRESS {
+        let mut part = None;
+        if open && now - self.progressed >= PROGRESS {
+            self.progressed = now;
+            part = Some(Part::Progress);
+            let before = self.volume();
             if let Some(audio) = &mut self.audio {
                 audio.refresh();
             }
-            self.dirty = true;
+            self.dirty |= self.volume() != before;
         }
 
         let sample = live && now - self.sampled >= FRAME;
@@ -851,22 +871,29 @@ impl App {
             }
             self.dirty = true;
         }
-        self.dirty |= self.gliding.is_some();
+        // Once per frame: the glass answers every step with a message, which wakes this loop again.
+        if self.gliding.is_some() && now - self.drawn >= FRAME {
+            self.dirty |= part.is_some(); // both at once are rare
+            part = Some(Part::Title);
+        }
         self.stepped = now;
 
         if sample || self.dirty {
-            let _ = self.move_glass(self.dirty);
+            let _ = self.move_glass();
         }
         let drew = std::mem::take(&mut self.dirty);
         if drew {
-            let _ = self.present();
+            part = Some(Part::All);
+        }
+        if let Some(part) = part {
+            let _ = self.present(part);
             self.drawn = now;
         }
         // Whatever the mouse does, redraw once per frame at most.
         if self.moving() || (drew && self.inside && self.gliding.is_none()) {
             Wait::NextFrame
         } else if self.gliding.is_some() {
-            Wait::For(FRAME.as_millis() as u32)
+            Wait::For(FRAME.saturating_sub(self.drawn.elapsed()).as_millis() as u32 + 1)
         } else if live {
             let left = FRAME.saturating_sub(self.sampled.elapsed());
             Wait::For(left.as_millis() as u32 + 1)
@@ -881,10 +908,12 @@ impl App {
         [&self.show, &self.open, &self.full, &self.pop].iter().any(|s| s.moving()) || self.sag.moving()
     }
 
-    fn move_glass(&self, reshape: bool) -> Result<()> {
+    fn move_glass(&mut self) -> Result<()> {
         let form = self.form();
         let seen = self.show.x.max(self.open.x);
-        if reshape {
+        let shape = [self.show.x, self.open.x, self.full.x, self.pop.x, self.sag.x];
+        if self.shaped != Some(shape) {
+            self.shaped = Some(shape);
             let left = (self.renderer.size.cx / 2) as f32 - form.w / 2.0 * self.renderer.scale;
             // The shortcuts have no bars.
             let bars = seen * mix(1.0 - self.pop.x, self.full.x, self.open.x);
@@ -896,7 +925,7 @@ impl App {
         self.glass.flow(self.flowed, beat, &form, color)
     }
 
-    fn present(&mut self) -> Result<()> {
+    fn present(&mut self, part: Part) -> Result<()> {
         let position = match self.down {
             Some(Hit::Seek) => (self.seek as f64 * self.media.length as f64) as i64,
             _ => self.media.position_at(media::now()),
@@ -916,7 +945,7 @@ impl App {
             hot: self.hot,
             down: self.down,
         };
-        let size = self.renderer.draw(&view)?;
+        let (size, changed) = self.renderer.draw(&view, part)?;
         self.width = size.cx;
         let at = self.corner(size.cx);
         let blend = BLENDFUNCTION {
@@ -926,17 +955,21 @@ impl App {
             ..Default::default()
         };
         unsafe {
-            UpdateLayeredWindow(
+            UpdateLayeredWindowIndirect(
                 self.hwnd,
-                None,
-                Some(&at),
-                Some(&size),
-                Some(self.renderer.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
+                &UPDATELAYEREDWINDOWINFO {
+                    cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                    pptDst: &at,
+                    psize: &size,
+                    hdcSrc: self.renderer.dc,
+                    pptSrc: &POINT::default(),
+                    pblend: &blend,
+                    dwFlags: ULW_ALPHA,
+                    prcDirty: &changed,
+                    ..Default::default()
+                },
             )
+            .ok()
         }
     }
 }
@@ -952,6 +985,14 @@ fn animations_on() -> bool {
         )
     };
     on.as_bool()
+}
+
+/// The next even percentage up or down, as the volume keys do in Windows.
+fn next_step(level: f32, up: bool) -> f32 {
+    let steps = level / VOLUME_STEP;
+    // A level that is on a step can read back a hair beside it.
+    let next = if up { (steps + 0.05).floor() + 1.0 } else { (steps - 0.05).ceil() - 1.0 };
+    (next * VOLUME_STEP).clamp(0.0, 1.0)
 }
 
 /// Where a title that is `by` too long is after `t` seconds: it waits, glides to its end, waits and
@@ -1042,6 +1083,7 @@ fn menu(hwnd: HWND, tray: bool) {
     };
     with(&mut |app| {
         app.menu_open = false;
+        app.raise(); // opening the menu raised only the text layer
         if !app.inside {
             app.start_timer(CLOSE, 250);
         }
@@ -1069,6 +1111,15 @@ fn menu(hwnd: HWND, tray: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_keys_move_in_even_steps() {
+        let percent = |level: f32, up| (next_step(level / 100.0, up) * 100.0).round();
+        assert_eq!((percent(65.2, true), percent(65.2, false)), (66.0, 64.0));
+        assert_eq!((percent(66.0, true), percent(66.0, false)), (68.0, 64.0));
+        assert_eq!((percent(65.9999, true), percent(66.0001, false)), (68.0, 64.0));
+        assert_eq!((percent(99.0, true), percent(100.0, true), percent(1.0, false)), (100.0, 100.0, 0.0));
+    }
 
     #[test]
     fn long_titles_glide_to_their_end_and_back() {

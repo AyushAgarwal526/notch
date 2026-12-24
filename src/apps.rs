@@ -35,9 +35,10 @@ pub fn show(app: String, title: String) {
     });
 }
 
-/// "Spotify.exe" and "Brave.Profile1" give "spotify" and "brave".
+/// "Spotify.exe" and "Brave.Profile1" give "spotify" and "brave". Some ids are a whole path.
 pub fn process_of(app: &str) -> String {
-    app.split('.').next().unwrap_or_default().to_lowercase()
+    let name = app.rsplit('\\').next().unwrap_or_default();
+    name.split('.').next().unwrap_or_default().to_lowercase()
 }
 
 /// Side of an app icon, in pixels.
@@ -174,7 +175,12 @@ mod tests {
 
     #[test]
     fn app_ids_give_process_names() {
-        for (app, name) in [("Spotify.exe", "spotify"), ("Brave", "brave"), ("Chrome.UserData.P1", "chrome")] {
+        for (app, name) in [
+            ("Spotify.exe", "spotify"),
+            ("Brave", "brave"),
+            ("Chrome.UserData.P1", "chrome"),
+            (r"{1AC14E77}\App\v1.0\Player.exe", "player"),
+        ] {
             assert_eq!(process_of(app), name);
         }
         assert_eq!(name_of(r"C:\Program Files\mpv\MPV.exe"), "mpv");

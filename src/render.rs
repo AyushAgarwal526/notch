@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -192,6 +192,17 @@ pub struct View<'a> {
     pub down: Option<Hit>,
 }
 
+/// What to redraw. The parts change often, and cost a fraction of everything.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Part {
+    All,
+    Title,
+    Progress,
+}
+
+const EVERYWHERE: D2D_RECT_F =
+    D2D_RECT_F { left: f32::MIN, top: f32::MIN, right: f32::MAX, bottom: f32::MAX };
+
 /// The notch's outline.
 pub struct Form {
     pub w: f32,
@@ -257,6 +268,8 @@ pub struct Renderer {
     time_end: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     cover: Option<(Arc<Art>, ID2D1BitmapBrush)>,
+    /// The area being redrawn; texts outside it are skipped.
+    clip: D2D_RECT_F,
     pub dc: HDC,
     bitmap: HBITMAP,
     /// The memory behind `bitmap`, `stride` bytes per row.
@@ -361,6 +374,7 @@ impl Renderer {
                 time_end,
                 icon,
                 cover: None,
+                clip: EVERYWHERE,
                 dc,
                 bitmap,
                 bits: bits.cast(),
@@ -371,20 +385,41 @@ impl Renderer {
         }
     }
 
-    /// Draws into the top-left of `dc` and returns the size used, in pixels.
-    pub fn draw(&mut self, v: &View) -> Result<SIZE> {
+    /// Draws into the top-left of `dc`. Returns the size used and the area that changed, in pixels.
+    /// If only a `part` is drawn, the rest must be as it was in the previous call.
+    pub fn draw(&mut self, v: &View, part: Part) -> Result<(SIZE, RECT)> {
         let form = form(v.show, v.open, v.full, v.sag);
         let Form { w, h, ear, sag, .. } = form;
         // An even width keeps the notch exactly centred while it changes size.
         let half = ((w / 2.0 + ear) * self.scale).ceil() as i32;
         let size = SIZE { cx: half * 2, cy: ((h + sag.max(0.0)) * self.scale).ceil() as i32 };
         let left = half as f32 / self.scale - w / 2.0;
+        self.clip = match part {
+            Part::All => EVERYWHERE,
+            Part::Title => {
+                let (from, to) = title_place(v.media);
+                rect(from, 9.0, to, 39.0)
+            }
+            Part::Progress => rect(PAD - 6.0, SEEK_ROW - 9.0, RIGHT + 6.0, SEEK_ROW + 9.0),
+        };
+        // Whole pixels, so that parts meet the rest without a seam.
+        let px = |dip: f32, max: i32| (dip * self.scale).clamp(0.0, max as f32);
+        let area = RECT {
+            left: px(self.clip.left + left, size.cx).floor() as i32,
+            top: px(self.clip.top, size.cy).floor() as i32,
+            right: px(self.clip.right + left, size.cx).ceil() as i32,
+            bottom: px(self.clip.bottom, size.cy).ceil() as i32,
+        };
 
         self.load_cover(v.media.art.as_ref())?;
         let accent = v.media.art.as_ref().map_or(PLAIN.0, |a| a.accent);
         unsafe {
             let t = &self.target;
             t.BeginDraw();
+            t.SetTransform(&Matrix3x2::identity());
+            let dip = |px: i32| px as f32 / self.scale;
+            let changed = rect(dip(area.left), dip(area.top), dip(area.right), dip(area.bottom));
+            t.PushAxisAlignedClip(&changed, D2D1_ANTIALIAS_MODE_ALIASED);
             t.Clear(None);
             t.SetTransform(&Matrix3x2::translation(left, 0.0));
             // Too faint to see, but Windows sends the mouse only to pixels that are not empty.
@@ -408,13 +443,17 @@ impl Renderer {
                 self.draw_controls(v, accent, reveal);
             }
             t.PopAxisAlignedClip();
+            t.PopAxisAlignedClip();
             t.EndDraw(None, None)?;
 
-            let used = WICRect { X: 0, Y: 0, Width: size.cx, Height: size.cy };
-            let rows = std::slice::from_raw_parts_mut(self.bits, self.stride * size.cy as usize);
-            self.canvas.CopyPixels(&used, self.stride as u32, rows)?;
+            let (cols, rows) = (area.right - area.left, area.bottom - area.top);
+            let source = WICRect { X: area.left, Y: area.top, Width: cols, Height: rows };
+            let first = self.bits.add(area.top as usize * self.stride + area.left as usize * 4);
+            let bytes = (rows as usize - 1) * self.stride + cols as usize * 4;
+            let copy = std::slice::from_raw_parts_mut(first, bytes);
+            self.canvas.CopyPixels(&source, self.stride as u32, copy)?;
         }
-        Ok(size)
+        Ok((size, area))
     }
 
     fn paint(&self, [r, g, b]: [f32; 3], a: f32) -> &ID2D1SolidColorBrush {
@@ -733,6 +772,10 @@ impl Renderer {
     }
 
     fn text(&self, s: &str, format: &IDWriteTextFormat, area: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        let clip = self.clip;
+        if area.right < clip.left || area.left > clip.right || area.bottom < clip.top || area.top > clip.bottom {
+            return;
+        }
         let s: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             self.target.DrawText(
@@ -855,10 +898,50 @@ mod tests {
                     hot: None,
                     down: None,
                 };
-                let size = r.draw(&v).unwrap();
+                let (size, _) = r.draw(&v, Part::All).unwrap();
                 let alpha = |x: i32, y: i32| unsafe { *r.bits.add(y as usize * r.stride + x as usize * 4 + 3) };
                 assert!((0..size.cy - 1).all(|y| alpha(size.cx / 2, y) > 0), "{scale} {show} {open}");
                 assert_eq!(alpha(0, size.cy - 1), 0, "bottom corner is outside");
+            }
+        }
+    }
+
+    #[test]
+    fn redrawing_a_part_gives_the_same_picture_as_redrawing_all() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let title = "A title that is much too long to fit in here".to_string();
+        let song = Media { title, artist: "Someone".into(), ..spotify() };
+        let hours = Media { length: 9000 * SECOND, players: players(3), ..song.clone() };
+        let view = |media, position: i64, glide| View {
+            media,
+            position: position * SECOND,
+            system: Volume { level: 0.5, muted: false },
+            own: None,
+            use_own: false,
+            glide,
+            pop: 0.0,
+            show: 1.0,
+            open: 1.0,
+            full: 1.0,
+            sag: 0.0,
+            hot: Some(Hit::Title),
+            down: None,
+        };
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for media in [&song, &hours] {
+                for (part, position, glide) in [(Part::Title, 60, 17.3), (Part::Progress, 100, 5.0)] {
+                    let mut r = Renderer::new(scale).unwrap();
+                    let picture = |r: &Renderer, size: SIZE| unsafe {
+                        std::slice::from_raw_parts(r.bits, r.stride * size.cy as usize).to_vec()
+                    };
+                    let (size, _) = r.draw(&view(media, 60, 5.0), Part::All).unwrap();
+                    let before = picture(&r, size);
+                    r.draw(&view(media, position, glide), part).unwrap();
+                    let partial = picture(&r, size);
+                    r.draw(&view(media, position, glide), Part::All).unwrap();
+                    assert!(partial != before, "something moved");
+                    assert!(partial == picture(&r, size), "scale {scale}");
+                }
             }
         }
     }
@@ -928,7 +1011,7 @@ mod tests {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let mut r = Renderer::new(2.0).unwrap();
         for (n, v) in views.iter().enumerate() {
-            let SIZE { cx: w, cy: h } = r.draw(v).unwrap();
+            let (SIZE { cx: w, cy: h }, _) = r.draw(v, Part::All).unwrap();
             let left = (n % 2) * cell_w + (cell_w - w as usize) / 2;
             for y in 0..cell_h {
                 for x in 0..cell_w {

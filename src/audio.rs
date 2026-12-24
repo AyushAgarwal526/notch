@@ -68,7 +68,7 @@ pub struct Audio {
     pub own: Option<Own>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Volume {
     pub level: f32,
     pub muted: bool,

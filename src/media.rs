@@ -88,6 +88,8 @@ pub enum Cmd {
     PlayersChanged,
     /// Shows and controls another one of the `players`.
     Pick(usize),
+    /// Follow the position, or stop. Only the open player shows it, and some apps report it often.
+    Watch(bool),
     TrackChanged,
     PlaybackChanged,
     TimelineChanged,
@@ -136,7 +138,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
     let _ = tx.send(Cmd::CurrentChanged);
 
     let mut media = Media::default();
-    let mut current: Option<(Session, [i64; 3])> = None;
+    let mut current: Option<(Session, [i64; 2])> = None;
+    let mut watching = false;
+    let mut timeline = 0;
     let mut icons: HashMap<String, Option<Arc<Vec<u8>>>> = HashMap::new();
     // The player chosen by hand, until Windows itself moves on to another one.
     let mut picked: Option<String> = None;
@@ -150,7 +154,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
             if let Some((old, tokens)) = current.take() {
                 let _ = old.RemoveMediaPropertiesChanged(tokens[0]);
                 let _ = old.RemovePlaybackInfoChanged(tokens[1]);
-                let _ = old.RemoveTimelinePropertiesChanged(tokens[2]);
+                watch(&old, &tx, &mut timeline, false);
             }
             media = Media::default();
             let mut sessions: Vec<Session> = Vec::new();
@@ -173,11 +177,21 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
                 media.app = id(&session);
                 media.current = at(&media.app).unwrap_or(0);
                 let tokens = subscribe(&session, &tx);
+                watch(&session, &tx, &mut timeline, watching);
                 let _ = read_track(&session, &mut media);
                 let _ = read_playback(&session, &mut media);
                 let _ = read_timeline(&session, &mut media);
                 current = Some((session, tokens));
             }
+        } else if let Cmd::Watch(on) = cmd {
+            watching = on;
+            if let Some((session, _)) = &current {
+                watch(session, &tx, &mut timeline, on);
+            }
+            if on {
+                let _ = tx.send(Cmd::TimelineChanged);
+            }
+            continue;
         } else if let Some((session, _)) = &current {
             // The app reports the outcome through its own change events.
             let _ = match cmd {
@@ -194,7 +208,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, changed: fn()) {
                     .map(drop),
                 Cmd::Shuffle => session.TryChangeShuffleActiveAsync(!media.shuffle).map(drop),
                 Cmd::Repeat => session.TryChangeAutoRepeatModeAsync(after(media.repeat)).map(drop),
-                Cmd::CurrentChanged | Cmd::PlayersChanged | Cmd::Pick(_) => Ok(()),
+                Cmd::CurrentChanged | Cmd::PlayersChanged | Cmd::Pick(_) | Cmd::Watch(_) => Ok(()),
             };
         }
         if !matches!(cmd, Cmd::Toggle | Cmd::Next | Cmd::Prev | Cmd::Seek(_) | Cmd::Shuffle | Cmd::Repeat) {
@@ -217,8 +231,8 @@ fn after(mode: Repeat) -> Repeat {
     }
 }
 
-fn subscribe(session: &Session, tx: &Sender<Cmd>) -> [i64; 3] {
-    let (a, b, c) = (tx.clone(), tx.clone(), tx.clone());
+fn subscribe(session: &Session, tx: &Sender<Cmd>) -> [i64; 2] {
+    let (a, b) = (tx.clone(), tx.clone());
     [
         session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
             let _ = a.send(Cmd::TrackChanged);
@@ -228,12 +242,24 @@ fn subscribe(session: &Session, tx: &Sender<Cmd>) -> [i64; 3] {
             let _ = b.send(Cmd::PlaybackChanged);
             Ok(())
         })),
-        session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = c.send(Cmd::TimelineChanged);
-            Ok(())
-        })),
     ]
     .map(|token| token.unwrap_or_default())
+}
+
+/// Starts or stops following the position. `token` is the running subscription, or 0.
+fn watch(session: &Session, tx: &Sender<Cmd>, token: &mut i64, on: bool) {
+    if *token != 0 {
+        let _ = session.RemoveTimelinePropertiesChanged(*token);
+        *token = 0;
+    }
+    if on {
+        let tx = tx.clone();
+        let changed = TypedEventHandler::new(move |_, _| {
+            let _ = tx.send(Cmd::TimelineChanged);
+            Ok(())
+        });
+        *token = session.TimelinePropertiesChanged(&changed).unwrap_or_default();
+    }
 }
 
 fn read_track(session: &Session, media: &mut Media) -> Result<()> {
